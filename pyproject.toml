@@ -7,7 +7,7 @@ name = "aios-kiro"
 version = "4.0.0"
 description = "AIOS — AI Engineering Operating System. Spec-driven development, embedded security gate and governance-as-code."
 dependencies = [
-    "PyYAML>=6.0",
+    "PyYAML>=6.0.5",
     "Jinja2>=3.1",
     "defusedxml>=0.7.1",  # XML de terceros (cobertura, .config del repo escaneado)
 ]

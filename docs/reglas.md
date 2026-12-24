@@ -20,6 +20,52 @@ del CI; la cobertura sólo se reporta. Las reglas de organización usan los dato
 | S10 | El gate y `aios iterate` respetan las mismas supresiones | `tests/test_suppressions.py::test_security_gate_respects_suppressions` · `tests/test_iterative_scanner_suppressions.py` |
 | S11 | Los literales prohibidos se cuentan pero nunca se devuelven por MCP | `tests/test_mcp_server.py::test_forbidden_literals_suggest_does_not_leak` |
 
+## El motor de Python
+
+| # | Regla | Pruebas |
+|---|---|---|
+| F1 | Cada destino peligroso tiene dos programas gemelos: en uno se entra y en el otro no | `tests/test_flow.py::test_one_twin_can_be_attacked_and_the_other_cannot` |
+| F2 | Todo ataque dice qué mandar y qué recibe el destino | `tests/test_flow.py::test_every_attack_says_what_to_send_and_what_comes_out` |
+| F3 | Lo que dice se cumple cuando el programa se ejecuta: programas al azar contra SQLite, `sh`, el disco y Python | `tests/test_flow.py::test_what_it_says_happens_when_the_programs_are_run` |
+| F4 | El juez sí se da cuenta de una receta que no hace nada y de una falla que nadie contó | `tests/test_flow.py::test_the_judge_notices_a_recipe_that_does_nothing` · `tests/test_flow.py::test_the_judge_notices_a_flaw_nobody_told` |
+| F5 | Revisar un programa no lo ejecuta | `tests/test_flow.py::test_looking_at_a_program_does_not_run_it` |
+| F6 | El dato se sigue de un archivo a otro | `tests/test_flow.py::test_the_data_is_followed_from_one_file_to_another` |
+| F7 | Lo que resistió se cuenta; lo que no se pudo leer se dice una vez | `tests/test_flow.py::test_what_resists_is_counted_and_not_forgotten` · `tests/test_flow.py::test_a_file_that_cannot_be_read_is_told_once` |
+| F8 | Un ORM que manda el valor aparte no se reporta; el mismo ORM con el texto pegado, sí | `tests/test_flow.py::test_an_orm_that_sends_the_value_apart_is_not_reported` · `tests/test_flow.py::test_the_same_orm_when_the_text_is_pasted` |
+| F9 | Una redirección es falla si el navegador termina en otro sitio, no si la dirección se ve rara | `tests/test_flow.py::test_a_check_that_lets_the_visitor_out` · `tests/test_flow.py::test_a_redirect_that_stays_home` · `tests/test_flow.py::test_a_check_of_the_server_is_tried_and_not_just_left_unreached` |
+| F10 | Si el ataque depende de una función que no se conoce, se dice qué se supone | `tests/test_flow.py::test_it_says_what_the_attack_takes_for_granted` |
+| F11 | Un filtro LDAP bien escapado no es falla | `tests/test_flow.py::test_an_escaped_filter_keeps_its_shape` |
+| F12 | Cada mal hábito se distingue de su gemelo correcto, y ninguna regla del motor se queda sin prueba | `tests/test_flow.py::test_a_habit_is_told_from_its_good_twin` · `tests/test_flow.py::test_no_rule_goes_without_a_test` |
+| F13 | Secretos adivinables, sesión que confía en lo que le dijeron y cookie sin cifrar | `tests/test_flow.py::test_secrets_that_can_be_guessed` · `tests/test_flow.py::test_a_session_that_trusts_what_it_was_told` · `tests/test_flow.py::test_a_cookie_that_also_travels_in_the_open` |
+| F14 | Quitar unas palabras no basta: se prueba con las que quedan | `tests/test_flow.py::test_a_filter_of_words_is_walked_around` |
+| F15 | `startswith("/srv/menu")` también lo cumple la carpeta de al lado | `tests/test_flow.py::test_the_folder_next_door_starts_with_the_same_name` |
+| F16 | Para que un programa se conecte a otro servidor hace falta la dirección completa | `tests/test_flow.py::test_a_connection_needs_the_whole_address` |
+| F17 | De cada arreglo típico, lo que dice Dowser es lo que pasa al correrlo con Flask | job `demo` de `.github/workflows/ci.yml` (`demo/fixes.test.mjs`) |
+
+## El comando `dowser`
+
+| # | Regla | Pruebas |
+|---|---|---|
+| D1 | Dice por dónde entra, qué mandar, qué pasa y cómo se arregla | `tests/test_dowser_cli.py::test_it_says_where_it_enters_what_to_send_and_how_to_fix_it` |
+| D2 | No poder revisar (código 2) no se confunde con estar limpio (código 0) | `tests/test_dowser_cli.py::test_what_could_not_be_reviewed_is_not_a_yes` · `tests/test_dowser_cli.py::test_nothing_to_fix` |
+| D3 | Archivo demasiado grande, ilegible o en el que una regla tarda demasiado: se dice | `tests/test_dowser_cli.py::test_a_file_too_big_or_that_cannot_be_read_is_said` · `tests/test_dowser_cli.py::test_a_rule_that_takes_forever_is_cut_and_said` |
+| D4 | Con `--staged` se revisa lo que se va a guardar, no lo que hay en el disco | `tests/test_dowser_cli.py::test_it_reviews_what_was_added_and_not_what_is_on_disk` · `tests/test_dowser_cli.py::test_the_data_reaches_a_file_that_did_not_change` · `tests/test_dowser_cli.py::test_a_file_that_was_renamed_and_edited` |
+| D5 | El gancho detiene un commit de verdad | `tests/test_dowser_cli.py::test_the_hook_stops_a_real_commit` |
+| D6 | Una excepción aprobada se menciona siempre | `tests/test_dowser_cli.py::test_an_exception_someone_approved_is_said_out_loud` |
+| D7 | Un acceso directo que sale del proyecto no se sigue; lo generado se salta y se dice | `tests/test_dowser_cli.py::test_a_link_out_of_the_project_is_not_followed` · `tests/test_dowser_cli.py::test_generated_folders_are_skipped_and_own_code_is_not` |
+| D8 | En inglés dice lo mismo, y a ninguna regla ni frase le falta su par | `tests/test_dowser_english.py::test_the_same_result_in_both_languages` · `tests/test_dowser_english.py::test_every_rule_has_its_pair_and_none_is_left_over` · `tests/test_dowser_english.py::test_every_phrase_has_its_pair_and_none_is_left_over` |
+| D9 | El ejemplo del README dice, letra por letra, lo que dice el comando | `tests/test_docs.py::test_the_example_in_the_readme_is_what_it_really_says` |
+
+## Lo que sólo autoriza la persona
+
+| # | Regla | Pruebas |
+|---|---|---|
+| P1 | El proyecto revisado no puede mandar código a ningún lado; con permiso va a donde dijo la persona | `tests/test_boundaries.py::test_a_project_cannot_send_the_code_anywhere` · `tests/test_boundaries.py::test_with_permission_it_goes_where_the_person_says` |
+| P2 | El proyecto no puede subir el número de consultas ni escoger el script que se corre | `tests/test_boundaries.py::test_a_project_cannot_raise_the_number_of_calls` · `tests/test_boundaries.py::test_a_project_cannot_choose_the_script_that_runs` |
+| P3 | Ninguna herramienta MCP sale de las carpetas permitidas, tampoco por un acceso directo | `tests/test_boundaries.py::test_every_tool_that_takes_a_folder_stays_inside` · `tests/test_boundaries.py::test_without_a_name_only_the_folder_where_it_started` · `tests/test_boundaries.py::test_starting_at_the_top_is_not_naming_a_project` |
+| P4 | Un nombre no puede pasar por opción ni por ruta; la arena sólo ataca esta máquina o lo que se nombró | `tests/test_boundaries.py::test_a_name_cannot_pass_for_an_option_or_a_path` · `tests/test_boundaries.py::test_the_arena_only_attacks_this_machine` · `tests/test_boundaries.py::test_the_arena_also_attacks_what_the_person_named` |
+| P5 | El reporte no ejecuta lo que escribió el proyecto | `tests/test_boundaries.py::test_the_report_does_not_run_what_the_project_wrote` |
+
 ## Clasificación antes del auto-fix
 
 | # | Regla | Pruebas |

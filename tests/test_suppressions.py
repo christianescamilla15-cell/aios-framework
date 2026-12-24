@@ -155,16 +155,17 @@ def test_list_expired():
 def test_security_gate_respects_suppressions(tmp_path):
     """End-to-end · run_security_gate con waiver debe suprimir finding."""
     from aios.core.security_gate import run_security_gate
+    from tests.ejemplos import PICKLE, PICKLE_LINE
 
-    (tmp_path / "bad.py").write_text('pickle.loads(x)\n')
+    (tmp_path / "bad.py").write_text(PICKLE)
     # Sin suppression · deberia FAIL
     r1 = run_security_gate(tmp_path)
     assert r1["status"] == "fail"
 
     # Con suppression matching el finding · debe pass
     sup = Suppression(
-        rule_id="STATIC-PICKLE-DESERIALIZATION",
-        file="bad.py", line=1,
+        rule_id="FLOW-DESERIALIZE",
+        file="bad.py", line=PICKLE_LINE,
         reason="legacy · safe upstream",
         approver="test",
     )

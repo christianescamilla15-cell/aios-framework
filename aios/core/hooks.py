@@ -31,13 +31,22 @@ SECRETS_PATTERNS = [
 ]
 
 
-# v1.7.0 · policy patterns (configurable via .aios/policy.toml in future)
+# Expresiones de `git grep -E`. Nada de (?...): esa sintaxis no lo tiene, y la regla se queda callada para siempre.
 POLICY_BLOCKERS = [
-    (r'customErrors\s+mode\s*=\s*["\']Off["\']', "customErrors mode=Off (CWE-209) · prod expone stack traces"),
-    (r'(?<!#)\s*compilation\s+debug\s*=\s*["\']true["\']', "compilation debug=true en .config · forbidden en prod"),
-    (r'ASPNETCORE_ENVIRONMENT["\']?\s*[:=]\s*["\']Development["\']', "ASPNETCORE_ENVIRONMENT=Development en config versionada"),
+    (r'customErrors[[:space:]]+mode[[:space:]]*=[[:space:]]*["\']Off["\']',
+     "customErrors mode=Off (CWE-209) · prod expone stack traces"),
+    (r'<compilation[[:space:]][^>]*debug[[:space:]]*=[[:space:]]*["\']true["\']',
+     "compilation debug=true en .config · forbidden en prod"),
+    (r'ASPNETCORE_ENVIRONMENT["\']?[[:space:]]*[:=][[:space:]]*["\']Development["\']',
+     "ASPNETCORE_ENVIRONMENT=Development en config versionada"),
 ]
 
+
+# Lo que cambia, con dos cuidados: un archivo renombrado y editado cuenta (sin --no-renames, el filtro lo deja fuera), y los
+# nombres con acentos salen tal cual (con quotePath, git les pone comillas y ningún comando los encuentra).
+STAGED = "git -c core.quotePath=false diff --cached --name-only --no-renames --diff-filter=ACM"
+# Busca en lo que se va a guardar, no en el disco, y da los archivos donde aparece.
+SEARCH = "tr '\\n' '\\0' | xargs -0 git --literal-pathspecs grep --cached -l"
 
 HOOK_TEMPLATES = {
     "pre-commit": {
@@ -62,10 +71,12 @@ fi
 # 3. Secrets scan
 echo "[AIOS] Scanning for secrets..."
 SECRETS_FOUND=0
-CHANGED=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null)
+CHANGED=$({staged} 2>/dev/null)
 if [ -n "$CHANGED" ]; then
     for pattern in {secrets_patterns}; do
-        if echo "$CHANGED" | xargs grep -l "$pattern" 2>/dev/null; then
+        HITS=$(echo "$CHANGED" | {search} -F -e "$pattern" -- 2>/dev/null)
+        if [ -n "$HITS" ]; then
+            echo "$HITS"
             echo "[AIOS] BLOCKED: secret pattern '$pattern' detected"
             SECRETS_FOUND=1
         fi
@@ -98,10 +109,12 @@ echo "[AIOS] Pre-commit checks passed ✓"
 # AIOS secrets-only pre-commit
 echo "[AIOS] Scanning for secrets..."
 FOUND=0
-CHANGED=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null)
+CHANGED=$({staged} 2>/dev/null)
 if [ -n "$CHANGED" ]; then
     for pattern in {secrets_patterns}; do
-        if echo "$CHANGED" | xargs grep -l "$pattern" 2>/dev/null; then
+        HITS=$(echo "$CHANGED" | {search} -F -e "$pattern" -- 2>/dev/null)
+        if [ -n "$HITS" ]; then
+            echo "$HITS"
             echo "[AIOS] BLOCKED: '$pattern' detected"
             FOUND=1
         fi
@@ -130,39 +143,23 @@ fi
 """,
     },
     "security": {
-        "description": "Security gate sobre staged files solamente · mas rapido que scan completo",
+        "description": "Security gate sobre lo que se va a guardar en el commit · prueba el ataque en Python",
         "script": """#!/bin/sh
-# AIOS security pre-commit hook · staged files only
-# Escaneo delta · solo archivos en git stage · mucho mas rapido que
-# scanear repo completo en proyectos grandes.
+# AIOS security pre-commit hook · revisa lo que está en git add, que no siempre es lo que hay en el disco.
 # Bypass · git commit --no-verify
-echo "[AIOS/security] Scanning staged files only..."
-
-STAGED_ALL=$(git diff --cached --name-only --diff-filter=ACM)
-STAGED_CODE=$(echo "$STAGED_ALL" | grep -Ev '\\.(md|txt|rst|png|jpg|svg|pdf|lock|json)$' | grep -v '^$')
-
-if [ -z "$STAGED_CODE" ]; then
-    echo "[AIOS/security] No code files staged · skip"
-    exit 0
-fi
-
-COUNT=$(echo "$STAGED_CODE" | wc -l)
-echo "[AIOS/security] Scanning $COUNT staged file(s)..."
-
-# Corre aios security-scan-staged con la lista · comando expone
-# scan_files() · retorna exit 1 si hay CRITICAL findings.
-echo "$STAGED_CODE" | aios security-scan-staged --stdin
+aios security-scan-staged --staged
 RC=$?
 
-if [ $RC -ne 0 ]; then
+if [ $RC -eq 1 ]; then
     echo ""
-    echo "[AIOS/security] CRITICAL findings en staged files · commit BLOQUEADO"
-    echo "  · fix · o agrega suppression con 'aios suppress add ...'"
-    echo "  · bypass emergencia con 'git commit --no-verify'"
-    exit 1
+    echo "[AIOS/security] Hay fallas CRITICAL en lo que ibas a guardar · commit DETENIDO"
+    echo "  · corrige, vuelve a hacer git add e intenta de nuevo"
+    echo "  · si no es un riesgo, déjalo por escrito con 'aios suppress add ...'"
+    echo "  · para saltarlo una vez: git commit --no-verify"
+elif [ $RC -ne 0 ]; then
+    echo "[AIOS/security] No se pudo revisar (código $RC) · commit DETENIDO · para seguir así: git commit --no-verify"
 fi
-
-echo "[AIOS/security] OK · no CRITICAL"
+exit $RC
 """,
     },
 }
@@ -172,18 +169,18 @@ def _build_lint_cmd(stacks: List[str]) -> str:
     """v1.7.0 · multi-stack lint commands."""
     cmds = []
     if "python" in stacks:
-        cmds.append('CHANGED_PY=$(git diff --cached --name-only --diff-filter=ACM | grep ".py$"); if [ -n "$CHANGED_PY" ]; then python -m py_compile $CHANGED_PY 2>&1; fi')
+        cmds.append('CHANGED_PY=$({staged} | grep ".py$"); if [ -n "$CHANGED_PY" ]; then python -m py_compile $CHANGED_PY 2>&1; fi')
     if "react" in stacks or "javascript" in stacks:
-        cmds.append('CHANGED_JS=$(git diff --cached --name-only --diff-filter=ACM | grep -E ".(jsx|tsx|js|ts)$"); if [ -n "$CHANGED_JS" ]; then npx eslint --quiet $CHANGED_JS 2>&1 || true; fi')
+        cmds.append('CHANGED_JS=$({staged} | grep -E ".(jsx|tsx|js|ts)$"); if [ -n "$CHANGED_JS" ]; then npx eslint --quiet $CHANGED_JS 2>&1 || true; fi')
     if "dotnet" in stacks:
-        cmds.append('CHANGED_CS=$(git diff --cached --name-only --diff-filter=ACM | grep -E ".(cs|vb)$"); if [ -n "$CHANGED_CS" ]; then dotnet format --verify-no-changes 2>&1 || true; fi')
+        cmds.append('CHANGED_CS=$({staged} | grep -E ".(cs|vb)$"); if [ -n "$CHANGED_CS" ]; then dotnet format --verify-no-changes 2>&1 || true; fi')
     if "java" in stacks:
-        cmds.append('CHANGED_JAVA=$(git diff --cached --name-only --diff-filter=ACM | grep ".java$"); if [ -n "$CHANGED_JAVA" ]; then mvn checkstyle:check -q 2>&1 || true; fi')
+        cmds.append('CHANGED_JAVA=$({staged} | grep ".java$"); if [ -n "$CHANGED_JAVA" ]; then mvn checkstyle:check -q 2>&1 || true; fi')
     if "php" in stacks:
-        cmds.append('CHANGED_PHP=$(git diff --cached --name-only --diff-filter=ACM | grep ".php$"); if [ -n "$CHANGED_PHP" ]; then php -l $CHANGED_PHP 2>&1 || true; fi')
+        cmds.append('CHANGED_PHP=$({staged} | grep ".php$"); if [ -n "$CHANGED_PHP" ]; then php -l $CHANGED_PHP 2>&1 || true; fi')
     if not cmds:
         return 'echo "[AIOS] No lint configured for detected stacks"'
-    return "\n".join(cmds)
+    return "\n".join(cmds).replace("{staged}", STAGED)
 
 
 def _build_test_cmd(stacks: List[str]) -> str:
@@ -204,13 +201,15 @@ def _build_test_cmd(stacks: List[str]) -> str:
 
 def _build_policy_checks() -> str:
     """v1.7.0 · policy regex blockers (per-pattern)."""
-    parts = ['CHANGED_FILES=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null)']
+    parts = [f"CHANGED_FILES=$({STAGED} 2>/dev/null)"]
     for pattern, msg in POLICY_BLOCKERS:
         # Escape single quotes for shell
         msg_esc = msg.replace("'", "'\\''")
         pat_esc = pattern.replace("'", "'\\''")
-        parts.append(f"""if [ -n "$CHANGED_FILES" ] && echo "$CHANGED_FILES" | xargs grep -lE '{pat_esc}' 2>/dev/null; then
-    echo "[AIOS] Policy: {msg_esc}"
+        parts.append(f"""HITS=$([ -n "$CHANGED_FILES" ] && echo "$CHANGED_FILES" | {SEARCH} -E -e '{pat_esc}' -- 2>/dev/null)
+if [ -n "$HITS" ]; then
+    echo "$HITS"
+    echo '[AIOS] Policy: {msg_esc}'
     POLICY_FAIL=1
 fi""")
     return "\n".join(parts)
@@ -249,6 +248,8 @@ def install_git_hook(root: Path, hook_name: str, stack: str = "auto") -> bool:
         test_cmd=test_cmd,
         policy_checks=policy_checks,
         secrets_patterns=secrets_patterns,
+        staged=STAGED,
+        search=SEARCH,
     )
 
     # Map hook names to git hook filenames

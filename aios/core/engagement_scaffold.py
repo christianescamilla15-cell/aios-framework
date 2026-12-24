@@ -70,12 +70,14 @@ def _quarter_default(root: Path) -> str:
     return _load_config(root).get("quarter_default", "2026-Q2")
 
 
-def run_scaffold(root: Path, args: list[str], timeout: int = 60) -> EngagementResult:
+def run_scaffold(root: Path, args: list[str], timeout: int = 60, script: Optional[Path] = None) -> EngagementResult:
     """Ejecuta scaffold.py con los argumentos provistos.
 
     args · pasa argparse-style ej. ["--app", "02-orders"] o ["--list"].
+    script · cuál correr. Sin él se usa el que diga el proyecto, y eso sólo vale cuando una persona pidió el comando
+    en su propio proyecto: las herramientas para agentes siempre lo pasan (boundaries.agent_script).
     """
-    script = _resolve_scaffold(root)
+    script = script or _resolve_scaffold(root)
     if script is None:
         return EngagementResult(
             ok=False,

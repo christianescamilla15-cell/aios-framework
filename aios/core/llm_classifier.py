@@ -43,6 +43,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from .boundaries import inside
+
 
 # ---------------------------------------------------------------------------
 # Result + Config dataclasses
@@ -210,7 +212,7 @@ def _find_cross_file(root: Path, snippet: str, current_file: str,
         cmd_result = subprocess.run(
             ["grep", "-rn", "--include=*.cs", "--include=*.py",
              "--include=*.java", "--include=*.php", "--include=*.cbl",
-             "--include=*.config", "--include=*.xml", "-F", token, str(root)],
+             "--include=*.config", "--include=*.xml", "-F", "-e", token, "--", str(root)],
             capture_output=True, text=True, timeout=10, check=False,
         )
         if cmd_result.returncode in (0, 1):
@@ -598,12 +600,15 @@ class LLMClassifier:
         "model": str,                      # ej. "claude-opus-4-7"
         "confidence_threshold": float,     # default 0.8
         "max_calls_per_scan": int,         # default 50 (budget cap)
-        "api_key_env": str,                # ej. "ANTHROPIC_API_KEY"
+        "api_key_env": str,                # sólo desde AIOS_LLM_KEY_ENV
         "timeout_seconds": int,            # default 30
         "cache_results": bool,             # default True
         "cache_path": str,                 # default ".aios-llm-cache.json"
-        "ollama_host": str,                # default "http://localhost:11434"
+        "ollama_host": str,                # sólo desde AIOS_OLLAMA_HOST
     }
+
+    Mandar código a un modelo de verdad necesita el permiso de quien revisa (`AIOS_LLM_PROVIDER`), porque esta
+    configuración la escribe el proyecto revisado. El filtro está en `boundaries.model_settings`.
     """
     def __init__(
         self,
@@ -664,21 +669,23 @@ class LLMClassifier:
         )
         return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
+    def _cache_file(self, root: Path) -> Optional[Path]:
+        """Dónde se guarda, si hay que guardarla. Nunca fuera del proyecto: la ruta viene en su propia configuración."""
+        return inside(root, self.cache_path) if self.cache_results else None
+
     def _load_cache(self, root: Path) -> None:
-        if not self.cache_results:
-            return
-        cache_file = root / self.cache_path
-        if cache_file.exists():
+        cache_file = self._cache_file(root)
+        if cache_file is not None and cache_file.exists():
             try:
                 self._cache = json.loads(cache_file.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
                 self._cache = {}
 
     def _save_cache(self, root: Path) -> None:
-        if not self.cache_results:
+        cache_file = self._cache_file(root)
+        if cache_file is None:
             return
         try:
-            cache_file = root / self.cache_path
             cache_file.write_text(
                 json.dumps(self._cache, indent=2, ensure_ascii=False),
                 encoding="utf-8",

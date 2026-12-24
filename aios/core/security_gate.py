@@ -25,38 +25,51 @@ Configuracion via aios-config.json (seccion `security_gate`):
 
 from __future__ import annotations
 
+import fnmatch
 import json
-import logging
 import os
 import re
 import shutil
 import signal
 import subprocess
-from dataclasses import dataclass, field
+import threading
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
+
+from aios.core.boundaries import NotAllowed, agent_name, model_settings
+from aios.flow import Report as FlowReport
+from aios.flow import scan_folder as _flow_scan
+from aios.flow.habits import KINDS as _HABITS
+from aios.flow.habits import guards_routes, habits
+from aios.flow.rules import RULES as _FLOW_RULES
+from aios.flow.rules import Rule
+from aios.words import SPANISH, Language, Phrase
+from aios.flow.scan import ANY
+from aios.flow.values import PLACE, parse
 
 
 # v3.7.5 · per-regex timeout para evitar catastrophic
 # backtracking sobre archivos largos (k8s YAML manifests · large config files).
 # Override via env var: AIOS_REGEX_TIMEOUT_SECONDS (default 2s).
 _REGEX_TIMEOUT_SECONDS = int(os.environ.get("AIOS_REGEX_TIMEOUT_SECONDS", "2"))
-_logger = logging.getLogger(__name__)
 
 
-def _safe_finditer(pattern: re.Pattern, content: str, file_path: str = "") -> list:
+def _safe_finditer(pattern: re.Pattern, content: str, file_path: str = "", slow: Optional[list[str]] = None) -> list:
     """v3.7.5 · regex con timeout per-call.
 
-    Si SIGALRM interrumpe (catastrophic backtracking) · retorna [] + log warning ·
-    scan continúa con próximos detectores · NO crash + NO hang.
+    Si SIGALRM interrumpe (catastrophic backtracking) · retorna [] y anota el archivo en `slow`, para decir que esa
+    regla no se terminó de revisar ahí · NO crash + NO hang.
 
     Unix-only (SIGALRM); Windows fallback es direct finditer sin protección
     (acceptable trade-off: AIOS prod corre Linux/Mac · Windows solo dev local).
 
     Override timeout: env var AIOS_REGEX_TIMEOUT_SECONDS (default 2s).
     """
-    if not hasattr(signal, "SIGALRM"):
-        # Windows fallback · no signal-based timeout disponible
+    if not hasattr(signal, "SIGALRM") or threading.current_thread() is not threading.main_thread():
+        # Windows no tiene SIGALRM, y Python sólo deja usar señales en el hilo principal (un servidor MCP
+        # atiende en otros): ahí se busca sin límite de tiempo en vez de fallar.
         return list(pattern.finditer(content))
 
     class _RegexTimeout(Exception):
@@ -70,12 +83,8 @@ def _safe_finditer(pattern: re.Pattern, content: str, file_path: str = "") -> li
     try:
         return list(pattern.finditer(content))
     except _RegexTimeout:
-        _logger.warning(
-            "regex timeout · pattern=%r file=%s · skipped this rule for this file "
-            "(set AIOS_REGEX_TIMEOUT_SECONDS=N to extend)",
-            pattern.pattern[:80] if hasattr(pattern, "pattern") else "?",
-            file_path,
-        )
+        if slow is not None:
+            slow.append(file_path)
         return []
     finally:
         signal.alarm(0)
@@ -91,20 +100,15 @@ DEFAULT_CONFIG = {
     "use_mythos_cli": False,
     "mythos_target_id": "aios-release-gate",
     "mythos_timeout_seconds": 60,
+    # Sólo nombres que nadie usa para su propio código. Los ambiguos (build, bin, packages, target…) se deciden por lo que
+    # hay al lado, en _MADE_BY, y los entornos de Python y los repositorios anidados, por lo que traen dentro.
     "exclude_dirs": [".git", ".venv", "venv", "node_modules", "__pycache__",
-                     "dist", "build", ".pytest_cache", ".mypy_cache",
-                     # Vendored third-party / test-fixture repos
-                     "repos", "vendor", "third_party", "third-party",
-                     # Java/Gradle/Maven build artifacts
-                     "target", ".gradle", ".idea",
-                     # Python packaging / eggs
-                     ".tox", ".eggs",
+                     ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis",
+                     "vendor", "third_party", "third-party",
+                     ".gradle", ".idea", ".tox", ".nox", ".eggs",
                      # Visual Studio IDE metadata (sesiones de chat del IDE
                      # matcheaban como credenciales plaintext)
-                     ".vs", ".vscode", "bin", "obj",
-                     # v3.3.0 fix · NuGet/vendored libs generan FPs de IP
-                     # literal en docs XML (log4net remoteAddress multicast)
-                     "packages",
+                     ".vs", ".vscode",
                      # Proxies SOAP autogenerados (Reference.vb/.cs de
                      # 1-3 MB cada uno · ruido sin accionable)
                      "Service References"],
@@ -126,6 +130,8 @@ DEFAULT_CONFIG = {
     # estricta cuando se quiera detectar TODO incluyendo comentarios.
     "exclude_comment_lines": True,
     "max_file_size_bytes": 2 * 1024 * 1024,
+    # v5.0.0 · en Python se sigue el dato y se prueba el ataque. En false, sólo se reconocen formas, como antes.
+    "python_flow": True,
 }
 
 
@@ -267,6 +273,46 @@ class Finding:
     llm_evidence: list = field(default_factory=list)
     llm_provider: Optional[str] = None
     llm_cached: bool = False
+    # v5.0.0 · lo que aporta el motor de flujo: por dónde entra el dato, qué se mandó y qué recibió el destino
+    origin: str = ""
+    origin_kind: str = ""  # web · model · local
+    trail: list[tuple[str, int]] = field(default_factory=list)
+    attack: str = ""
+    result: str = ""
+    works: bool = True  # False: el ataque descompone la instrucción, pero no la completa
+    others: list[tuple[str, str]] = field(default_factory=list)  # lo que además tienen que traer otras entradas
+    assumes: list[str] = field(default_factory=list)  # lo que se da por hecho de funciones que no se conocen
+    also: list[tuple[str, int]] = field(default_factory=list)  # los demás lugares, cuando se agrupan
+
+
+@dataclass
+class Review:
+    """Lo que se encontró y también lo que no se pudo revisar."""
+
+    findings: list[Finding] = field(default_factory=list)
+    files: int = 0
+    too_big: list[str] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)  # Python que no se pudo leer: ahí sólo hubo reglas por forma
+    unfinished: list[str] = field(default_factory=list)  # funciones demasiado largas para seguirlas completas
+    unreached: list[str] = field(default_factory=list)  # destinos a los que llega algo de fuera, y no se supo cómo
+    broken: list[tuple[str, str]] = field(default_factory=list)  # (archivo, error): falló el motor de flujo
+    slow: list[str] = field(default_factory=list)  # archivos donde alguna regla por forma tardó demasiado y se cortó
+    skipped: list[str] = field(default_factory=list)  # carpetas generadas, de terceros o excluidas por el proyecto
+    resisted: int = 0  # destinos a los que llega un dato de fuera y ningún ataque funcionó
+    notes: list[str] = field(default_factory=list)  # lo que pidió el proyecto y sólo puede autorizar la persona
+
+    @property
+    def gaps(self) -> list[str]:
+        """Lo que falta por revisar, en frases cortas. Vacío si se revisó todo."""
+        parts = (
+            (self.too_big, "{n} archivo demasiado grande", "{n} archivos demasiado grandes"),
+            (self.unread, "{n} archivo de Python que no se pudo leer", "{n} archivos de Python que no se pudieron leer"),
+            (self.unfinished, "{n} función sin terminar de revisar", "{n} funciones sin terminar de revisar"),
+            (self.unreached, "{n} destino que no se pudo probar", "{n} destinos que no se pudieron probar"),
+            (self.broken, "{n} archivo en el que falló el motor", "{n} archivos en los que falló el motor"),
+            (self.slow, "{n} archivo donde una regla tardó demasiado", "{n} archivos donde una regla tardó demasiado"),
+        )
+        return [Phrase(one if len(items) == 1 else many, n=len(items)) for items, one, many in parts if items]
 
 
 # Extension groups · detectores se filtran por ext para evitar meta-FPs
@@ -1809,7 +1855,7 @@ _DETECTORS: list[tuple[str, re.Pattern, str, str, str, frozenset[str] | None]] =
         frozenset({".py", ".ts", ".json", ".yaml", ".yml"}),
     ),
     (
-        "CWE-1336",
+        "CWE-704",
         re.compile(
             # f-string con .value_as_string · token CloudFormation
             # opacado · viola cdk-cfnparameter-token-rules.
@@ -1819,11 +1865,11 @@ _DETECTORS: list[tuple[str, re.Pattern, str, str, str, frozenset[str] | None]] =
         "AWS-CDK-FSTRING-WITH-TOKEN",
         "HIGH",
         "f-string envuelve CfnParameter.value_as_* · Token CFN no se "
-        "resuelve en build-time · usar Fn.join / Fn.sub · CWE-1336",
+        "resuelve en build-time · usar Fn.join / Fn.sub · CWE-704",
         frozenset({".py"}),
     ),
     (
-        "CWE-1336",
+        "CWE-704",
         re.compile(
             # Concatenación / método Python sobre .value_as_string:
             #   param.value_as_string + "..."
@@ -1838,7 +1884,7 @@ _DETECTORS: list[tuple[str, re.Pattern, str, str, str, frozenset[str] | None]] =
         "HIGH",
         "Token CfnParameter manipulado con operador Python (+, str(), "
         ".lower/.upper/.replace) · build-time resolution forzada · "
-        "usar Fn.join / Fn.sub · CWE-1336",
+        "usar Fn.join / Fn.sub · CWE-704",
         frozenset({".py"}),
     ),
     (
@@ -2125,7 +2171,7 @@ _DETECTORS: list[tuple[str, re.Pattern, str, str, str, frozenset[str] | None]] =
         re.compile(
             # buildspec.yaml con `env.variables` pero sin `TZ:` explícito. Sin zona horaria
             # fija los pipelines registran horas inconsistentes entre ejecutores.
-            r"""(?s)\benv\s*:[^\n]*\n(?:[ \t]+[^\n]*\n){0,20}?"""
+            r"""(?s)\benv\s*:[^\n]*\n(?:[ \t][^\n]*\n){0,20}?"""
             r"""[ \t]+variables\s*:(?:(?!\bTZ\s*:)[\s\S]){0,400}?"""
             r"""(?:phases\s*:|$)"""
         ),
@@ -2181,19 +2227,26 @@ _DETECTORS: list[tuple[str, re.Pattern, str, str, str, frozenset[str] | None]] =
 ]
 
 
-def _load_config(root: Path) -> dict:
-    """Merge aios-config.json security_gate section con defaults."""
+def _read_config(root: Path) -> tuple[dict, str]:
+    """Los valores de fábrica con lo que diga aios-config.json encima, y por qué no se pudo leer, si no se pudo."""
     merged = DEFAULT_CONFIG.copy()
     cfg_file = root / "aios-config.json"
-    if cfg_file.exists():
-        try:
-            data = json.loads(cfg_file.read_text(encoding="utf-8"))
-            user = data.get("security_gate", {})
-            if isinstance(user, dict):
-                merged.update(user)
-        except (json.JSONDecodeError, OSError):
-            pass
-    return merged
+    if not cfg_file.exists():
+        return merged, ""
+    try:
+        data = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as error:
+        return merged, Phrase("aios-config.json no se pudo leer ({error}): se usaron los valores de fábrica", error=error)
+    user = data.get("security_gate", {}) if isinstance(data, dict) else None
+    if not isinstance(user, dict):
+        return merged, Phrase("aios-config.json no tiene la forma esperada: se usaron los valores de fábrica")
+    merged.update(user)
+    return merged, ""
+
+
+def _load_config(root: Path) -> dict:
+    """Merge aios-config.json security_gate section con defaults."""
+    return _read_config(root)[0]
 
 
 def _match_exclude_files(
@@ -2209,7 +2262,6 @@ def _match_exclude_files(
     Matches contra filename, relative-to-root, y full path. Retorna True
     si el archivo debe ser excluido.
     """
-    import fnmatch
     if not patterns:
         return False
     name = path.name
@@ -2240,159 +2292,290 @@ def _match_exclude_files(
     return False
 
 
-def _walk_files(root: Path, config: dict):
-    skip_dirs = set(config.get("exclude_dirs", []))
-    skip_exts = set(config.get("exclude_exts", []))
-    skip_files_raw = config.get("exclude_files", [])
-    max_size = int(config.get("max_file_size_bytes", 2 * 1024 * 1024))
-    for path in root.rglob("*"):
-        if not path.is_file():
-            continue
-        if any(part in skip_dirs for part in path.parts):
-            continue
-        # v3.5.0 · match por nombre completo para soportar dobles-suffix
-        # como .min.js / .min.css (path.suffix solo retorna el último).
-        name_lc = path.name.lower()
-        if any(name_lc.endswith(ext) for ext in skip_exts):
-            continue
-        if _match_exclude_files(path, root, skip_files_raw):
-            continue
-        try:
-            if path.stat().st_size > max_size:
+def _excluded(path: Path, root: Path, config: dict) -> bool:
+    """Por extensión (por nombre completo, para que valgan `.min.js` y `.min.css`) o por nombre."""
+    name = path.name.lower()
+    return (any(name.endswith(ext) for ext in config.get("exclude_exts", []))
+            or _match_exclude_files(path, root, config.get("exclude_files", [])))
+
+
+# Carpetas que escribe una herramienta. Se saltan si al lado está lo que las genera, y no sólo por llamarse así: hay
+# proyectos con su código en `packages/` y sus programas en `bin/`, y saltarlos sería aprobar sin haber mirado.
+_DOTNET = ("*.csproj", "*.vbproj", "*.fsproj")
+_MADE_BY = {
+    "bin": _DOTNET, "obj": _DOTNET, "packages": ("*.sln", "packages.config"),
+    "target": ("pom.xml", "Cargo.toml", "build.sbt"),
+    "build": ("setup.py", "pyproject.toml", "package.json", "build.gradle", "build.gradle.kts", "CMakeLists.txt"),
+    "dist": ("setup.py", "pyproject.toml", "package.json"),
+}
+# Las que nadie espera que se revisen: decir que se saltaron sería ruido.
+_NOT_WORTH_SAYING = frozenset({".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache",
+                               ".ruff_cache", ".hypothesis", ".gradle", ".idea", ".tox", ".nox", ".eggs", ".vs", ".vscode"})
+
+
+def _is_foreign(folder: Path, name: str, beside: list[str]) -> bool:
+    """Si esa carpeta la generó una herramienta o es otro proyecto. `beside` es lo que hay junto a ella."""
+    if any(fnmatch.fnmatch(other, sign) for sign in _MADE_BY.get(name, ()) for other in beside):
+        return True
+    inner = folder / name
+    is_python_env = (inner / "pyvenv.cfg").is_file() and any((inner / d).is_dir() for d in ("bin", "Scripts"))
+    return is_python_env or (inner / ".git").exists()
+
+
+def _walk_files(root: Path, config: dict, too_big: Optional[list[str]] = None,
+                skipped: Optional[list[str]] = None) -> Iterator[Path]:
+    """Los archivos del proyecto, siempre en el mismo orden.
+
+    Las carpetas excluidas se comparan sólo dentro del proyecto: uno que vive en `/build` o en `~/repos` se revisa
+    completo. Un enlace que apunta fuera del proyecto no se sigue.
+    """
+    skip = set(config.get("exclude_dirs", []))
+    limit = int(config.get("max_file_size_bytes", 2 * 1024 * 1024))
+    inside = root.resolve()
+    for folder, folders, names in os.walk(root):
+        left_out = {d for d in folders if d in skip or _is_foreign(Path(folder), d, names)}
+        if skipped is not None:
+            skipped += sorted((Path(folder) / d).relative_to(root).as_posix() for d in left_out - _NOT_WORTH_SAYING)
+        folders[:] = sorted(set(folders) - left_out)
+        for name in sorted(names):
+            path = Path(folder) / name
+            if _excluded(path, root, config):
                 continue
-        except OSError:
+            if path.is_symlink() and not path.resolve().is_relative_to(inside):
+                continue
+            try:
+                if not path.is_file():
+                    continue
+                if path.stat().st_size > limit:
+                    if too_big is not None:
+                        too_big.append(path.relative_to(root).as_posix())
+                    continue
+            except OSError:
+                continue
+            yield path
+
+
+def _chosen_files(root: Path, files: Iterable[str], config: dict) -> Iterator[Path]:
+    """Los archivos pedidos por nombre, si están dentro del proyecto."""
+    inside = root.resolve()
+    for name in map(str.strip, files):
+        path = (root / name).resolve() if name else inside
+        if path.is_relative_to(inside) and path.is_file() and not _excluded(path, inside, config):
+            yield root / path.relative_to(inside)
+
+
+# Lo que en Python ya no se decide por la forma del texto, sino probando el ataque o leyendo el árbol del programa
+# (`aios/flow/habits.py`). Estas reglas quedan de respaldo donde eso no llega: un archivo que no se puede leer o, las del
+# ataque, una función que no se terminó.
+_TAKEN_BY_FLOW = frozenset({
+    "STATIC-SQL-FSTRING", "STATIC-SQL-CONCAT", "STATIC-CMD-SHELL-TRUE", "STATIC-XSS-FSTRING-HTML",
+    "STATIC-PATH-TRAVERSAL", "STATIC-PICKLE-DESERIALIZATION", "STATIC-XXE-LXML",
+})
+
+
+def _severity_in_context(rule_id: str, severity: str, text: str, m: re.Match) -> Optional[str]:
+    """La gravedad que corresponde según lo que rodea a la coincidencia, o None si ahí no hay falla."""
+    if rule_id == "STATIC-GENERIC-EXCEPTION-CATCH-CSHARP":
+        if _catch_block_has_logging(text, m.end()) or _catch_has_when_filter(text, m.end()):
+            return "LOW"
+    elif rule_id == "AUTH-MISSING-NET-CONTROLLER":
+        if _class_has_authorize_attr(text, m.start()) or _method_has_authorize_attr_inline(m.group()):
+            return None
+    elif rule_id == "ASPNET-CONTROLLER-MISSING-APICONTROLLER":
+        if _class_has_apicontroller_attr(text, m.start()):
+            return None
+    elif rule_id == "AWS-CDK-ALB-WITHOUT-WAF":
+        if re.search(r"\b(?:wafv2\.CfnWebACLAssociation|WebACLAssociation)\b", text):
+            return None
+    elif rule_id == "ORG-RESOURCE-SUFFIX-MISSING" and not re.search(r"(?i)cdk|constructs|boto3|pulumi|aws", text):
+        return None                             # `op.drop_index(…, table_name="ventas")` no crea nada en la nube
+    elif rule_id in _NEEDED_KWARG and _call_body_has_kwarg(text, m.end() - 1, _NEEDED_KWARG[rule_id]):
+        return None
+    return severity
+
+
+# Reglas «le falta este argumento»: con él, no hay falla.
+_NEEDED_KWARG = {
+    "AWS-CDK-LAMBDA-NO-LOG-RETENTION": "log_retention",
+    "AWS-CDK-RDS-NO-STORAGE-ENCRYPTION": "storage_encrypted",
+    "AWS-CDK-S3-NO-PUBLIC-ACCESS-BLOCK": "block_public_access",
+}
+
+
+def _findings_by_shape(content: str, rel: str, config: dict, proven: Optional[frozenset[int]],
+                       slow: Optional[list[str]] = None) -> Iterator[Finding]:
+    """Reglas que reconocen un patrón en el texto, y los literales prohibidos.
+
+    `proven` es None si el motor de flujo no revisó este archivo; si lo revisó, trae las líneas que le faltaron.
+    """
+    ext = Path(rel).suffix.lower()
+    skip_comments = bool(config.get("exclude_comment_lines", True))
+    # Sin comentarios y con los mismos números de línea: un patrón citado en un comentario no es una falla.
+    text = _strip_inline_comments(content, ext) if skip_comments else content
+    lines = content.splitlines()
+
+    def shown(line: int) -> str:
+        return lines[line - 1] if 0 < line <= len(lines) else ""
+
+    for cwe, pattern, rule_id, severity, _desc, exts in _DETECTORS:
+        if exts is not None and ext not in exts:
             continue
-        yield path
+        for m in _safe_finditer(pattern, text, rel, slow):
+            line = text.count("\n", 0, m.start()) + 1
+            if proven is not None and (rule_id in _HABITS or rule_id in _TAKEN_BY_FLOW and line not in proven):
+                continue
+            real = _severity_in_context(rule_id, severity, text, m)
+            if real is not None and not (skip_comments and _is_comment_line(shown(line), ext)):
+                yield Finding(cwe, real, rule_id, rel, line, shown(line).strip()[:160])
+    for literal in filter(None, config.get("forbidden_literals", [])):
+        for m in re.finditer(re.escape(literal), content):
+            line = content.count("\n", 0, m.start()) + 1
+            if not (skip_comments and _is_comment_line(shown(line), ext)):
+                yield Finding("CWE-798", "CRITICAL", f"FORBIDDEN-LITERAL-{literal[:20]}", rel, line, literal)
+
+
+def _findings_by_habit(texts: dict[str, str]) -> Iterator[Finding]:
+    """Lo que se ve en cada programa de Python sin seguir ningún dato."""
+    trees = {rel: parse(text) for rel, text in texts.items()}
+    guarded = any(guards_routes(tree) for tree in trees.values())
+    for rel, tree in trees.items():
+        lines = texts[rel].splitlines()
+        for rule_id, line in habits(tree, rel, guarded):
+            severity, cwe = _HABITS[rule_id]
+            yield Finding(cwe, severity, rule_id, rel, line, lines[line - 1].strip()[:160] if line <= len(lines) else "")
+
+
+def _read(path: Path) -> Optional[str]:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+
+
+def _findings_by_flow(flow: FlowReport, root: Path, texts: dict[str, str]) -> Iterator[Finding]:
+    for f in flow.findings:
+        # El destino puede estar en un archivo que no se pidió revisar, pero al que llega el dato.
+        lines = (texts.get(f.file) or _read(root / f.file) or "").splitlines()
+        snippet = lines[f.line - 1].strip()[:160] if 0 < f.line <= len(lines) else ""
+        yield Finding(f"CWE-{f.cwe}", f.severity, f.rule, f.file, f.line, snippet, origin=f.origin,
+                      origin_kind=f.origin_kind, trail=list(f.trail), attack=f.attack, result=f.result, works=f.works,
+                      others=[(name, Phrase("el valor que espera el programa") if text == PLACE else text)
+                              for name, text in f.others if text != ANY], assumes=list(f.assumes))
+
+
+def review(root: Path, config: Optional[dict] = None, files: Optional[Iterable[str]] = None) -> Review:
+    """Revisa el proyecto completo, o sólo `files` (rutas dentro de `root`), y dice también lo que no pudo revisar.
+
+    En Python sigue los datos de fuera y prueba el ataque; en los demás lenguajes reconoce formas peligrosas. Si el
+    proyecto trae ontología (policy o domain-ontology.yaml), cada hallazgo sale clasificado con la acción que toca; con
+    `llm_classifier.enabled`, los que quedan en `pause_for_review` los relee un modelo (RFC-003, niveles 1 y 2).
+    """
+    cfg = config or _load_config(root)
+    out = Review()
+    chosen = _walk_files(root, cfg, out.too_big, out.skipped) if files is None else _chosen_files(root, files, cfg)
+    texts = {path.relative_to(root).as_posix(): text for path in chosen if (text := _read(path)) is not None}
+    out.files = len(texts)
+
+    python = [root / rel for rel in texts if rel.endswith(".py")] if cfg.get("python_flow", True) else []
+    flow = _flow_scan(root, python)
+    out.unread = [f for f in flow.unread if f in texts]
+    out.unfinished = [str(u) for u in flow.unfinished]
+    out.unreached = [f"{file}:{line}" for _, file, line in flow.unreached]
+    out.broken = flow.broken
+    out.resisted = len(flow.resisted)
+    missed = {*out.unread, *(file for file, _ in flow.broken)}
+    analyzed = {path.relative_to(root).as_posix() for path in python} - missed
+
+    found = [*_findings_by_flow(flow, root, texts), *_findings_by_habit({f: texts[f] for f in texts if f in analyzed})]
+    for rel, content in texts.items():
+        pending = frozenset().union(*(u.lines for u in flow.unfinished if u.file == rel))
+        found += _findings_by_shape(content, rel, cfg, pending if rel in analyzed else None, out.slow)
+    out.slow = sorted(set(out.slow))
+
+    ontology = _load_ontology_for_scan(root, cfg)
+    classifier = None
+    try:
+        classifier = _load_llm_classifier(cfg)
+    except NotAllowed as refusal:
+        out.notes.append(refusal.args[0])
+    for finding in found:
+        _enrich_finding_with_ontology(finding, ontology)
+        _enrich_finding_with_llm(finding, root, classifier)
+    out.findings = sorted(found, key=lambda f: (f.file, f.line, f.rule_id))
+    return out
 
 
 def scan_directory(root: Path, config: Optional[dict] = None) -> list[Finding]:
-    """Scan `root` con detectores embedded + forbidden literals.
+    """Los hallazgos del proyecto completo. Para saber además qué no se pudo revisar, `review`."""
+    return review(root, config).findings
 
-    v1.8.0 · RFC-003 Nivel 1 · si existe ontology (policy dir o
-    domain-ontology.yaml en root), cada finding emitido queda
-    clasificado (bug · business_rule · migration_candidate · unclear)
-    y con accion recomendada (auto_fix · pause_for_review · skip · warn).
 
-    v1.9.0 · RFC-003 Nivel 2 · si llm_classifier.enabled=true en config,
-    findings con ontology_action=pause_for_review son re-evaluados por
-    LLM (Claude/GPT/Ollama) con context (code + git blame + cross-file).
-    Override de decisión si confidence >= threshold.
+def scan_files(root: Path, files: list[str], config: Optional[dict] = None) -> list[Finding]:
+    """Los hallazgos de esos archivos (rutas dentro de `root`). Lo usa el gancho de pre-commit."""
+    return review(root, config, files).findings
+
+
+# Avisos que se repiten en cada ruta de un archivo: se cuentan una vez por archivo.
+_ONCE_PER_FILE = frozenset({"AUTH-MISSING-FLASK-ROUTE", "MISSING-RATE-LIMIT-FLASK-ROUTE",
+                            "MISSING-RATE-LIMIT-EXPRESS-ROUTE"})
+
+
+def group_findings(findings: Iterable[Finding]) -> list[Finding]:
+    """Un dato que llega a veinte lugares se arregla en uno: se presenta una vez, con la lista de los demás.
+
+    Se agrupa al presentar y no al buscar, para que una excepción (`aios-suppressions.json`) cubra sólo su línea.
     """
-    cfg = config or _load_config(root)
-    findings: list[Finding] = []
-    forbidden = [lit for lit in cfg.get("forbidden_literals", []) if lit]
-    skip_comments = bool(cfg.get("exclude_comment_lines", True))
-    # v1.8.0 · load domain ontology (opcional · no-op si no existe)
-    ontology = _load_ontology_for_scan(root, cfg)
-    # v1.9.0 · load LLM classifier (opt-in · no-op si disabled)
-    llm_classifier = _load_llm_classifier(cfg)
+    groups: dict[tuple, Finding] = {}
+    for f in findings:
+        if f.origin:
+            key: tuple = (f.rule_id, f.origin, f.trail[0] if f.trail else (f.file, f.line))
+        elif f.rule_id in _ONCE_PER_FILE:
+            key = (f.rule_id, f.file)
+        else:
+            key = (f.rule_id, f.file, f.line, len(groups))
+        if key in groups:
+            groups[key].also.append((f.file, f.line))
+        else:
+            groups[key] = replace(f, also=[])
+    return list(groups.values())
 
-    for fp in _walk_files(root, cfg):
-        try:
-            content = fp.read_text(encoding="utf-8", errors="ignore")
-        except (OSError, UnicodeDecodeError):
-            continue
-        rel = str(fp.relative_to(root))
-        fp_ext = fp.suffix.lower()
-        lines_cache = content.splitlines()
-        # v1.7.3 · content sanitizado (comentarios reemplazados por
-        # espacios preservando offsets) para evitar FPs donde regex
-        # multi-linea capturan patterns citados en comentarios.
-        scan_content = (
-            _strip_inline_comments(content, fp_ext)
-            if skip_comments else content
-        )
 
-        def _emit_unless_comment(finding: Finding) -> None:
-            """v1.7.2 · skip findings que caen en lineas de comentario.
+_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 
-            v1.8.0 · RFC-003 Nivel 1 · enrich con domain ontology.
-            v1.9.0 · RFC-003 Nivel 2 · LLM classifier para findings
-            que Nivel 1 marcó como pause_for_review.
-            """
-            if skip_comments and 0 < finding.line <= len(lines_cache):
-                if _is_comment_line(lines_cache[finding.line - 1], fp_ext):
-                    return
-            # v1.8.0 · Nivel 1 · ontology classification
-            _enrich_finding_with_ontology(finding, ontology)
-            # v1.9.0 · Nivel 2 · LLM re-classification (opt-in · solo pause)
-            _enrich_finding_with_llm(finding, root, llm_classifier)
-            findings.append(finding)
 
-        for cwe, pattern, rule_id, severity, desc, file_exts in _DETECTORS:
-            if file_exts is not None and fp_ext not in file_exts:
-                continue
-            # v1.7.3 · detector regex opera sobre content sin comentarios
-            for m in _safe_finditer(pattern, scan_content, rel):
-                line_no = scan_content.count("\n", 0, m.start()) + 1
-                snippet = lines_cache[line_no - 1].strip()[:160] if line_no - 1 < len(lines_cache) else ""
-                # v3.5.0 · degradar catch genérico a LOW si hay logging
-                eff_severity = severity
-                if rule_id == "STATIC-GENERIC-EXCEPTION-CATCH-CSHARP" and \
-                        _catch_block_has_logging(scan_content, m.end()):
-                    eff_severity = "LOW"
-                # v3.7.4 · degradar catch genérico
-                # a LOW si tiene cláusula `when (...)` (intent específico
-                # de filtro · no es catch-all sloppy).
-                if rule_id == "STATIC-GENERIC-EXCEPTION-CATCH-CSHARP" and \
-                        _catch_has_when_filter(scan_content, m.end()):
-                    eff_severity = "LOW"
-                # v3.7.4 skip
-                # AUTH-MISSING-NET-CONTROLLER cuando la clase tiene
-                # `[Authorize]` o el método sí lo declara debajo del
-                # `[HttpPost/Put/Delete/Patch]`. El regex original sólo
-                # mira la línea inmediatamente siguiente.
-                if rule_id == "AUTH-MISSING-NET-CONTROLLER":
-                    if _class_has_authorize_attr(scan_content, m.start()):
-                        continue
-                    if _method_has_authorize_attr_inline(
-                        scan_content[m.start():m.end()]
-                    ):
-                        continue
-                # v3.6.3 · skip ApiController controllers que SÍ tienen
-                # el atributo [ApiController] 1-8 líneas arriba.
-                if rule_id == "ASPNET-CONTROLLER-MISSING-APICONTROLLER" \
-                        and _class_has_apicontroller_attr(scan_content,
-                                                           m.start()):
-                    continue
-                # v3.6.4 · skip CDK Lambda con log_retention · parens balanceados
-                if rule_id == "AWS-CDK-LAMBDA-NO-LOG-RETENTION" and \
-                        _call_body_has_kwarg(scan_content, m.end() - 1,
-                                              "log_retention"):
-                    continue
-                # v3.6.4 · skip CDK RDS con storage_encrypted · parens balanceados
-                if rule_id == "AWS-CDK-RDS-NO-STORAGE-ENCRYPTION" and \
-                        _call_body_has_kwarg(scan_content, m.end() - 1,
-                                              "storage_encrypted"):
-                    continue
-                # v3.6.5 · skip ALB si WAF WebACLAssociation existe en el archivo
-                if rule_id == "AWS-CDK-ALB-WITHOUT-WAF" and \
-                        re.search(r"\b(?:wafv2\.CfnWebACLAssociation|"
-                                  r"WebACLAssociation)\b", scan_content):
-                    continue
-                # v3.6.5 · skip S3 Bucket con block_public_access explícito
-                if rule_id == "AWS-CDK-S3-NO-PUBLIC-ACCESS-BLOCK" and \
-                        _call_body_has_kwarg(scan_content, m.end() - 1,
-                                              "block_public_access"):
-                    continue
-                _emit_unless_comment(Finding(
-                    cwe=cwe, severity=eff_severity, rule_id=rule_id,
-                    file=rel, line=line_no, snippet=snippet,
-                ))
+def by_severity(finding: Finding) -> tuple[int, bool]:
+    """Para ordenar: primero lo más grave, y entre iguales, lo que tiene un ataque que funciona."""
+    rank = _SEVERITIES.index(finding.severity) if finding.severity in _SEVERITIES else len(_SEVERITIES)
+    return rank, not (finding.attack and finding.works)
 
-        # forbidden_literals siguen usando content original (v1.7.2
-        # el line-by-line filter es suficiente · los literals no
-        # cruzan lineas).
-        for literal in forbidden:
-            for m in re.finditer(re.escape(literal), content):
-                line_no = content.count("\n", 0, m.start()) + 1
-                _emit_unless_comment(Finding(
-                    cwe="CWE-798", severity="CRITICAL",
-                    rule_id=f"FORBIDDEN-LITERAL-{literal[:20]}",
-                    file=rel, line=line_no, snippet=literal,
-                ))
 
-    return findings
+def explain(rule_id: str, say: Language = SPANISH) -> Rule:
+    """Qué significa una regla y cómo se corrige. Las que van por forma dicen las dos cosas en una sola frase."""
+    if rule_id.startswith("FORBIDDEN-LITERAL-"):
+        return Rule(say("Un literal que este proyecto prohíbe"), say("Quítalo del código; si es un secreto, cámbialo también"))
+    if say.english:
+        from aios.english import RULES, SHAPES
+        return RULES.get(rule_id) or Rule(SHAPES.get(rule_id, ""), "")
+    if rule_id in _FLOW_RULES:
+        return _FLOW_RULES[rule_id]
+    return Rule(next((desc for _, _, rule, _, desc, _ in _DETECTORS if rule == rule_id), ""), "")
+
+
+def as_dict(finding: Finding, say: Language = SPANISH) -> dict:
+    """Un hallazgo listo para JSON, con lo que hace falta para entenderlo y corregirlo."""
+    rule = explain(finding.rule_id, say)
+    out: dict = {"cwe": finding.cwe, "severity": finding.severity, "rule_id": finding.rule_id, "file": finding.file,
+                 "line": finding.line, "title": rule.title}
+    optional = {
+        "fix": rule.fix, "origin": finding.origin, "origin_kind": finding.origin_kind, "attack": finding.attack,
+        "with": {name: say.tell(text) for name, text in finding.others}, "assumes": [say.tell(text) for text in finding.assumes],
+        "result": finding.result[:400], "trail": [f"{file}:{line}" for file, line in finding.trail],
+        "also": [f"{file}:{line}" for file, line in finding.also],
+    }
+    out.update({name: value for name, value in optional.items() if value})
+    if finding.attack:
+        out["works"] = finding.works
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2461,13 +2644,14 @@ def _enrich_finding_with_ontology(finding: Finding, ontology: dict) -> None:
 # ---------------------------------------------------------------------------
 
 def _load_llm_classifier(cfg: dict):
-    """Crea LLMClassifier desde config si enabled · None si opt-out."""
+    """El clasificador que pide el proyecto, o nada si no lo pide. Falla con NotAllowed si falta el permiso."""
     llm_cfg = (cfg or {}).get("llm_classifier") or {}
     if not llm_cfg.get("enabled", False):
         return None
+    settings = model_settings(llm_cfg)
     try:
         from .llm_classifier import LLMClassifier
-        return LLMClassifier.from_config(llm_cfg)
+        return LLMClassifier.from_config(settings)
     except ImportError:
         return None
     except Exception:  # noqa: BLE001 · init failures no deben romper scan
@@ -2506,107 +2690,6 @@ def _enrich_finding_with_llm(
         )
 
 
-def scan_files(
-    root: Path,
-    files: list[str],
-    config: Optional[dict] = None,
-) -> list[Finding]:
-    """Escanea una lista especifica de archivos (relativos a `root`).
-
-    Util para pre-commit hooks que solo quieren analizar staged files.
-    Aplica los mismos detectores + forbidden_literals que scan_directory
-    pero sin recorrer el filesystem completo.
-    """
-    cfg = config or _load_config(root)
-    findings: list[Finding] = []
-    forbidden = [lit for lit in cfg.get("forbidden_literals", []) if lit]
-    skip_exts = set(cfg.get("exclude_exts", []))
-    skip_files_raw = cfg.get("exclude_files", [])
-    skip_comments = bool(cfg.get("exclude_comment_lines", True))
-    # v1.8.0 · RFC-003 Nivel 1 · load ontology
-    ontology = _load_ontology_for_scan(root, cfg)
-    # v1.9.0 · RFC-003 Nivel 2 · load LLM classifier (opt-in)
-    llm_classifier = _load_llm_classifier(cfg)
-
-    for file_rel in files:
-        file_rel = file_rel.strip()
-        if not file_rel:
-            continue
-        fp = (root / file_rel).resolve()
-        # Safety · no salir del root
-        try:
-            fp.relative_to(root.resolve())
-        except ValueError:
-            continue
-        if not fp.is_file():
-            continue
-        # v3.5.0 · match por nombre completo para soportar dobles-suffix
-        name_lc = fp.name.lower()
-        if any(name_lc.endswith(ext) for ext in skip_exts):
-            continue
-        if _match_exclude_files(fp, root, skip_files_raw):
-            continue
-        try:
-            content = fp.read_text(encoding="utf-8", errors="ignore")
-        except (OSError, UnicodeDecodeError):
-            continue
-        fp_ext = fp.suffix.lower()
-        lines_cache = content.splitlines()
-        # v1.7.3 · content sanitizado para detectores (ver scan_directory)
-        scan_content = (
-            _strip_inline_comments(content, fp_ext)
-            if skip_comments else content
-        )
-
-        def _emit_unless_comment(finding: Finding) -> None:
-            if skip_comments and 0 < finding.line <= len(lines_cache):
-                if _is_comment_line(lines_cache[finding.line - 1], fp_ext):
-                    return
-            _enrich_finding_with_ontology(finding, ontology)
-            _enrich_finding_with_llm(finding, root, llm_classifier)
-            findings.append(finding)
-
-        for cwe, pattern, rule_id, severity, desc, file_exts in _DETECTORS:
-            if file_exts is not None and fp_ext not in file_exts:
-                continue
-            for m in _safe_finditer(pattern, scan_content, str(fp)):
-                line_no = scan_content.count("\n", 0, m.start()) + 1
-                snippet = (
-                    lines_cache[line_no - 1].strip()[:160]
-                    if line_no - 1 < len(lines_cache) else ""
-                )
-                # v3.5.0 · degradar catch genérico a LOW si hay logging
-                eff_severity = severity
-                if rule_id == "STATIC-GENERIC-EXCEPTION-CATCH-CSHARP" and \
-                        _catch_block_has_logging(scan_content, m.end()):
-                    eff_severity = "LOW"
-                # v3.7.4 · degrade if `when` filter
-                if rule_id == "STATIC-GENERIC-EXCEPTION-CATCH-CSHARP" and \
-                        _catch_has_when_filter(scan_content, m.end()):
-                    eff_severity = "LOW"
-                # v3.7.4 if rule_id == "AUTH-MISSING-NET-CONTROLLER":
-                    if _class_has_authorize_attr(scan_content, m.start()):
-                        continue
-                    if _method_has_authorize_attr_inline(
-                        scan_content[m.start():m.end()]
-                    ):
-                        continue
-                _emit_unless_comment(Finding(
-                    cwe=cwe, severity=eff_severity, rule_id=rule_id,
-                    file=file_rel, line=line_no, snippet=snippet,
-                ))
-
-        for literal in forbidden:
-            for m in re.finditer(re.escape(literal), content):
-                line_no = content.count("\n", 0, m.start()) + 1
-                _emit_unless_comment(Finding(
-                    cwe="CWE-798", severity="CRITICAL",
-                    rule_id=f"FORBIDDEN-LITERAL-{literal[:20]}",
-                    file=file_rel, line=line_no, snippet=literal,
-                ))
-    return findings
-
-
 def _run_mythos_cli(root: Path, cfg: dict) -> Optional[list[Finding]]:
     """Opt-in · delega al CLI mythos si el usuario lo tiene instalado.
 
@@ -2619,13 +2702,13 @@ def _run_mythos_cli(root: Path, cfg: dict) -> Optional[list[Finding]]:
         return None
     try:
         result = subprocess.run(
-            [cli, "scan", cfg.get("mythos_target_id", "aios-release-gate"),
+            [cli, "scan", agent_name(str(cfg.get("mythos_target_id", "aios-release-gate")), "mythos_target_id"),
              "--root", str(root), "--json"],
             capture_output=True, text=True,
             timeout=cfg.get("mythos_timeout_seconds", 60),
             check=False,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.TimeoutExpired, OSError, NotAllowed):
         return None
     if result.returncode not in (0, 1, 2, 3):  # mythos usa exit codes para PASS/FAIL
         return None
@@ -2656,10 +2739,14 @@ def run_security_gate(root: Path) -> dict:
         "detail": "...",
         "blocking": bool,
         "findings_summary": {"CRITICAL": n, "HIGH": n, ...},
-        "top_findings": [{"cwe", "file", "line", "rule_id"}, ...],
+        "top_findings": [{"cwe", "file", "line", "rule_id", "attack", "result", ...}, ...],
+        "files": n,
+        "not_reviewed": ["1 función sin terminar de revisar", ...],
     }
+
+    «pass» quiere decir que se revisó todo y no hay nada: si algo quedó sin revisar, es «warn».
     """
-    cfg = _load_config(root)
+    cfg, config_error = _read_config(root)
     if not cfg.get("enabled", True):
         return {
             "check": "Security static scan",
@@ -2670,12 +2757,28 @@ def run_security_gate(root: Path) -> dict:
 
     findings: Optional[list[Finding]] = None
     source = "embedded"
+    gaps: list[str] = [config_error] if config_error else []
+    notes: list[str] = []
+    skipped: list[str] = []
+    files: Optional[int] = None
     if cfg.get("use_mythos_cli"):
         findings = _run_mythos_cli(root, cfg)
         if findings is not None:
             source = "mythos-cli"
     if findings is None:
-        findings = scan_directory(root, cfg)
+        reviewed = review(root, cfg)
+        findings, files = reviewed.findings, reviewed.files
+        gaps += reviewed.gaps
+        notes, skipped = reviewed.notes, reviewed.skipped
+        if not files:
+            return {
+                "check": "Security static scan",
+                "status": "skip",
+                "detail": " · ".join(["no hay archivos que revisar", *gaps]),
+                "blocking": False,
+                "files": 0,
+                "not_reviewed": gaps,
+            }
 
     # Apply suppressions (file-based waivers) antes de contar severity.
     suppressed_count = 0
@@ -2688,8 +2791,9 @@ def run_security_gate(root: Path) -> dict:
     except Exception:  # noqa: BLE001
         pass
 
+    groups = group_findings(findings)
     by_sev: dict[str, int] = {}
-    for f in findings:
+    for f in groups:
         by_sev[f.severity] = by_sev.get(f.severity, 0) + 1
 
     crit = by_sev.get("CRITICAL", 0)
@@ -2712,17 +2816,18 @@ def run_security_gate(root: Path) -> dict:
             detail = f"{high} HIGH > max_high={max_high} · non-strict ({source})"
     elif findings:
         status = "warn" if crit + high > 0 else "pass"
-        detail = f"{len(findings)} findings · {crit} CRITICAL · {high} HIGH ({source})"
+        detail = f"{len(groups)} findings · {crit} CRITICAL · {high} HIGH ({source})"
     else:
         status = "pass"
         detail = f"0 findings ({source})"
+    if gaps:
+        status = "warn" if status == "pass" else status
+        detail += " · sin revisar: " + ", ".join(gaps)
+    if skipped:
+        detail += f" · carpetas que no se revisan: {', '.join(skipped[:5])}{' …' if len(skipped) > 5 else ''}"
+    detail += "".join(f" · {note}" for note in notes)
 
-    top = []
-    for f in sorted(findings, key=lambda x: (x.severity != "CRITICAL", x.severity != "HIGH"))[:5]:
-        top.append({
-            "cwe": f.cwe, "severity": f.severity, "rule_id": f.rule_id,
-            "file": f.file, "line": f.line,
-        })
+    top = [as_dict(f) for f in sorted(groups, key=by_severity)[:5]]
 
     # v1.8.0 · RFC-003 Nivel 1 · recolecta findings que requieren review humano
     # v1.9.0 · RFC-003 Nivel 2 · incluye reasoning del LLM si hubo override
@@ -2766,6 +2871,10 @@ def run_security_gate(root: Path) -> dict:
         "findings_summary": by_sev,
         "top_findings": top,
         "suppressed_count": suppressed_count,
+        "files": files,
+        "not_reviewed": gaps,
+        "notes": notes,
+        "skipped": skipped,
         # v1.8.0 · RFC-003 Nivel 1 · ontology outputs
         "requires_human_review": requires_review,
         "ontology_counts": ontology_counts,

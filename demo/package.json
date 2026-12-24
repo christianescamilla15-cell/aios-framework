@@ -1,0 +1,16 @@
+{
+  "name": "dowser-demo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "python3.14 build.py && node first.mjs",
+    "test": "node --test --test-concurrency=1"
+  },
+  "devDependencies": {
+    "@fontsource/spline-sans": "5.3.1",
+    "@fontsource/spline-sans-mono": "5.3.1",
+    "axe-core": "4.14.1",
+    "puppeteer-core": "26.3.0",
+    "pyodide": "314.0.8"
+  }
+}

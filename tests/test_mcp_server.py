@@ -7,7 +7,14 @@ from pathlib import Path
 
 import pytest
 
+from aios.core.boundaries import MCP_ROOTS
 from aios.mcp_server import app
+from tests.ejemplos import PICKLE, SQL
+
+
+@pytest.fixture(autouse=True)
+def _the_person_allows_this_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv(MCP_ROOTS, str(tmp_path))
 
 
 def test_mcp_app_registered():
@@ -53,9 +60,8 @@ def test_security_scan_clean_project_returns_zero(tmp_path):
 
 def test_security_scan_dirty_project_surfaces_findings(tmp_path):
     from aios.mcp_server import security_scan
-    (tmp_path / "bad.py").write_text(
-        'import pickle\npickle.loads(x)\ncursor.execute(f"SELECT {x}")\n'
-    )
+    (tmp_path / "bad.py").write_text(PICKLE)
+    (tmp_path / "worse.py").write_text(SQL)
     result = security_scan(str(tmp_path))
     assert result["total_findings"] >= 2
     assert result["by_severity"].get("CRITICAL", 0) >= 2

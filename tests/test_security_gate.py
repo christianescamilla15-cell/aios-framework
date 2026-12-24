@@ -10,9 +10,11 @@ import pytest
 from aios.core.security_gate import (
     DEFAULT_CONFIG,
     _load_config,
+    review,
     run_security_gate,
     scan_directory,
 )
+from tests.ejemplos import PICKLE, SHELL, SQL, XSS
 
 
 # ── embedded scanner ──────────────────────────────────────────────────
@@ -27,30 +29,29 @@ def test_clean_project_produces_zero_findings(tmp_path):
 
 
 def test_detects_sql_fstring(tmp_path):
-    (tmp_path / "x.py").write_text(
-        'cursor.execute(f"SELECT * FROM t WHERE id = {x}")\n'
-    )
+    (tmp_path / "x.py").write_text(SQL)
     findings = scan_directory(tmp_path)
     assert any(f.cwe == "CWE-89" for f in findings)
 
 
 def test_detects_shell_true(tmp_path):
-    (tmp_path / "x.py").write_text(
-        'import subprocess\nsubprocess.run("ls", shell=True)\n'
-    )
+    (tmp_path / "x.py").write_text(SHELL)
     findings = scan_directory(tmp_path)
     assert any(f.cwe == "CWE-78" for f in findings)
 
 
 def test_detects_pickle_loads(tmp_path):
-    (tmp_path / "x.py").write_text('import pickle\npickle.loads(b"")\n')
+    (tmp_path / "x.py").write_text(PICKLE)
     findings = scan_directory(tmp_path)
     assert any(f.cwe == "CWE-502" for f in findings)
 
 
 def test_detects_xxe_resolve_entities(tmp_path):
     (tmp_path / "x.py").write_text(
-        'from lxml import etree\nparser = etree.XMLParser(resolve_entities=True)\n'
+        'from flask import Flask, request\nfrom lxml import etree\n\napp = Flask(__name__)\n\n\n'
+        '@app.post("/orders")\ndef orders():\n'
+        '    parser = etree.XMLParser(resolve_entities=True)\n'
+        '    return etree.fromstring(request.get_data(), parser).text\n'
     )
     findings = scan_directory(tmp_path)
     assert any(f.cwe == "CWE-611" for f in findings)
@@ -68,9 +69,7 @@ def test_detects_forbidden_literal(tmp_path):
 
 def test_skips_excluded_dirs(tmp_path):
     (tmp_path / ".venv").mkdir()
-    (tmp_path / ".venv" / "bad.py").write_text(
-        'subprocess.run("x", shell=True)\n'
-    )
+    (tmp_path / ".venv" / "bad.py").write_text(SHELL)
     findings = scan_directory(tmp_path)
     assert not any("bad.py" in f.file for f in findings)
 
@@ -125,10 +124,8 @@ def test_gate_pass_on_clean_project(tmp_path):
 
 
 def test_gate_fails_on_critical_over_threshold(tmp_path):
-    (tmp_path / "bad.py").write_text(
-        'import pickle\npickle.loads(x)\n'
-        'cursor.execute(f"SELECT {x}")\n'
-    )
+    (tmp_path / "bad.py").write_text(PICKLE)
+    (tmp_path / "worse.py").write_text(SQL)
     result = run_security_gate(tmp_path)
     assert result["status"] == "fail"
     assert result["blocking"] is True
@@ -137,9 +134,7 @@ def test_gate_fails_on_critical_over_threshold(tmp_path):
 
 def test_gate_warn_on_high_non_strict(tmp_path):
     # XSS es HIGH · max_high default 5 · un HIGH debe ser pass
-    (tmp_path / "r.py").write_text(
-        'def v(u): return f"<h1>{u}</h1>"\n'
-    )
+    (tmp_path / "r.py").write_text(XSS)
     result = run_security_gate(tmp_path)
     assert result["status"] == "warn"
     assert result["blocking"] is False
@@ -149,9 +144,7 @@ def test_gate_strict_mode_fails_on_high(tmp_path):
     (tmp_path / "aios-config.json").write_text(json.dumps({
         "security_gate": {"strict": True, "max_high": 0}
     }))
-    (tmp_path / "r.py").write_text(
-        'def v(u): return f"<h1>{u}</h1>"\n'
-    )
+    (tmp_path / "r.py").write_text(XSS)
     result = run_security_gate(tmp_path)
     assert result["status"] == "fail"
     assert result["blocking"] is True
@@ -161,7 +154,7 @@ def test_gate_disabled_returns_skip(tmp_path):
     (tmp_path / "aios-config.json").write_text(json.dumps({
         "security_gate": {"enabled": False}
     }))
-    (tmp_path / "bad.py").write_text('pickle.loads(x)\n')
+    (tmp_path / "bad.py").write_text(PICKLE)
     result = run_security_gate(tmp_path)
     assert result["status"] == "skip"
     assert result["blocking"] is False
@@ -169,8 +162,8 @@ def test_gate_disabled_returns_skip(tmp_path):
 
 def test_gate_returns_top_findings_sorted_by_severity(tmp_path):
     # 1 CRITICAL + 1 HIGH · CRITICAL debe aparecer primero
-    (tmp_path / "a.py").write_text('pickle.loads(x)\n')
-    (tmp_path / "b.py").write_text('def v(u): return f"<h1>{u}</h1>"\n')
+    (tmp_path / "a.py").write_text(PICKLE)
+    (tmp_path / "b.py").write_text(XSS)
     result = run_security_gate(tmp_path)
     top = result["top_findings"]
     assert len(top) >= 2
@@ -350,14 +343,14 @@ def test_php_detector_does_not_fire_in_python(tmp_path):
     assert not any("PHP" in f.rule_id for f in findings)
 
 
-def test_vendored_repos_dir_is_excluded_by_default(tmp_path):
-    """Regression · repos/ (vendored test fixtures) no se escanea."""
-    (tmp_path / "repos" / "juice-shop").mkdir(parents=True)
-    (tmp_path / "repos" / "juice-shop" / "bad.js").write_text(
-        "el.innerHTML = userInput;\n"
-    )
-    findings = scan_directory(tmp_path)
-    assert not any("bad.js" in f.file for f in findings)
+def test_another_project_inside_this_one_is_skipped_and_said(tmp_path):
+    """Un repositorio clonado adentro no es de este proyecto. Una carpeta que sólo se llama `repos` sí."""
+    for name in ("cloned", "repos"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "bad.js").write_text("el.innerHTML = userInput;\n")
+    (tmp_path / "cloned" / ".git").mkdir()
+    assert {f.file for f in scan_directory(tmp_path)} == {"repos/bad.js"}
+    assert review(tmp_path).skipped == ["cloned"]
 
 
 def test_sql_fstring_requires_sql_keyword(tmp_path):
@@ -788,6 +781,7 @@ def test_auth_missing_still_fires_when_depends_is_unrelated(tmp_path):
 def test_detects_verbose_error_traceback_py(tmp_path):
     (tmp_path / "api.py").write_text(
         'import traceback\n'
+        '@app.get("/x")\n'
         'def handler():\n'
         '    try: x = 1/0\n'
         '    except Exception: return {"error": traceback.format_exc()}\n'
@@ -801,6 +795,7 @@ def test_detects_verbose_error_traceback_py(tmp_path):
 
 def test_detects_verbose_error_str_e_in_response_py(tmp_path):
     (tmp_path / "api.py").write_text(
+        '@app.get("/x")\n'
         'def handler():\n'
         '    try: x = 1/0\n'
         '    except Exception as e: return {"error": str(e)}\n'
@@ -1219,10 +1214,11 @@ def test_credential_file_write_unrelated_filename_no_fire(tmp_path):
 
 def test_detects_bare_except_py(tmp_path):
     (tmp_path / "x.py").write_text(
-        'def f():\n'
-        '    try: do()\n'
-        '    except:\n'
-        '        return None\n'
+        'def f(jobs):\n'
+        '    for job in jobs:\n'
+        '        try: job()\n'
+        '        except:\n'
+        '            continue\n'
     )
     findings = scan_directory(tmp_path)
     assert any(
@@ -1532,8 +1528,18 @@ def test_sql_fstring_still_fires_with_keyword(tmp_path):
     (tmp_path / "bad.py").write_text(
         'cursor.execute(f"SELECT * FROM users WHERE id={uid}")\n'
     )
-    findings = scan_directory(tmp_path)
+    findings = scan_directory(tmp_path, {**DEFAULT_CONFIG, "python_flow": False})
     assert any(f.rule_id == "STATIC-SQL-FSTRING" for f in findings)
+
+
+def test_a_loose_line_is_not_a_flaw_until_someone_says_where_the_data_comes_from(tmp_path):
+    (tmp_path / "loose.py").write_text(
+        'def by_id(cursor):\n'
+        '    uid = 7\n'
+        '    cursor.execute(f"SELECT * FROM users WHERE id={uid}")\n'
+    )
+    (tmp_path / "real.py").write_text(SQL)
+    assert {f.file for f in scan_directory(tmp_path) if f.cwe == "CWE-89"} == {"real.py"}
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -79,3 +79,7 @@ coverage.xml
 .aios/
 governance-requests/
 governance-escalations/
+
+# Demo
+demo/dist/
+demo/node_modules/

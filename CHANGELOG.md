@@ -2,6 +2,41 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/); versiones [SemVer](https://semver.org/lang/es/).
 
+## [5.0.0] · 2026-12-24 · Dowser prueba el ataque
+
+En Python ya no busca renglones que se parecen a una falla: sigue el dato que llega de fuera, le manda ataques por el camino
+que encontró y enseña con qué texto se entra.
+
+### Seguridad
+- ⚠️ **Actualiza si usas la 4.0.0 sobre código de otros.** Obedecía el `aios-config.json` del proyecto revisado, que podía
+  mandar archivos a otro servidor, elegir el script que corría el servidor MCP y escribir fuera de su carpeta. Ahora eso
+  sólo lo autoriza la persona, con variables de entorno
+  ([ADR 0006](docs/adr/0006-que-pide-el-proyecto-y-que-autoriza-la-persona.md)).
+- Las herramientas MCP sólo alcanzan las carpetas de `AIOS_MCP_ROOTS` o, sin ella, la carpeta donde arrancó el servidor.
+- La arena sólo ataca esta máquina, o los servidores de `AIOS_ARENA_HOSTS`.
+- El reporte de cumplimiento en HTML escapa lo que viene del proyecto.
+- El gancho de pre-commit revisa lo que está en `git add`, no lo que hay en el disco: antes se podía guardar una falla que ya
+  se había corregido sólo en el disco.
+
+### Nuevo
+- Comando `dowser`: `--staged`, `--todo`, `--json`, `--sarif` (con el recorrido del dato, para GitHub) y `--en`.
+- Motor de Python (`aios/flow/`): 14 destinos con ataque, 4 usos peligrosos (hash, azar, cookie), 4 avisos de «no sé de dónde
+  viene» y 15 malos hábitos leídos del árbol y no del texto.
+- Cada hallazgo trae por dónde entra, con qué texto se probó, qué recibió el destino, qué se supone y cómo se arregla.
+- Lo que no se pudo revisar y los destinos que resistieron se cuentan en el resultado, también en el de MCP.
+- `tests/reality.py`: programas al azar que se ejecutan de verdad para comprobar lo que dijo el motor.
+- [Demo](https://ch-demo-aios.vercel.app/?lang=es) (`demo/`): cuatro programas que intentan defenderse y un editor para
+  arreglarlos. El motor y el programa corren dentro del navegador, sin servidor.
+- `herramientas/examen_owasp.py`: califica con OWASP Benchmark para Python ([mediciones](docs/mediciones.md)).
+
+### Cambia
+- El clasificador con un modelo necesita `AIOS_LLM_PROVIDER`; los avisos, `AIOS_SLACK_WEBHOOK` (se retira
+  `notifications.env_override`); el generador de expedientes por MCP, `AIOS_ENGAGEMENT_SCRIPT`.
+- En `.py`, las reglas `STATIC-SQL-*`, `STATIC-CMD-SHELL-TRUE`, `STATIC-XSS-FSTRING-HTML`, `STATIC-PATH-TRAVERSAL`,
+  `STATIC-PICKLE-DESERIALIZATION` y `STATIC-XXE-LXML` las sustituyen las `FLOW-*`; sólo se usan donde el motor no pudo leer.
+  Una supresión por regla con el nombre viejo hay que renovarla con el nuevo.
+- `ORG-RESOURCE-SUFFIX-MISSING` sólo mira archivos que de verdad describen recursos de nube.
+
 ## [4.0.0] · 2026-11-24 · primera versión pública
 
 Historia nueva a partir del árbol de la 3.8.2. Las reglas de organización pasan a ser datos de una

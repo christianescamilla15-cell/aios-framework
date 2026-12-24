@@ -10,7 +10,7 @@ C4Context
   title Contexto · AIOS
   Person(dev, "Ingeniero", "Moderniza o desarrolla una aplicación con flujo spec-driven")
   Person(aprobador, "Aprobador", "Firma solicitudes de accesos y recursos")
-  System(aios, "AIOS", "Specs + security gate + gobierno como código + discovery de modernización")
+  System(aios, "AIOS y Dowser", "Escáner que prueba el ataque + specs + compuerta + gobierno como código + discovery de modernización")
   System_Ext(repo, "Repositorio analizado", "Código, configuración, IaC y specs del proyecto")
   System_Ext(kiro, "Kiro / agente IA", "Consume steering y herramientas MCP")
   System_Ext(llm, "Proveedor LLM", "Anthropic · OpenAI · Ollama (opcional)")
@@ -33,6 +33,7 @@ C4Container
   Person(dev, "Ingeniero")
   System_Ext(kiro, "Kiro / agente IA")
   System_Boundary(b, "AIOS") {
+    Container(dowser, "Comando dowser", "Python 3.11+ · argparse", "aios/cli/dowser.py · terminal, JSON y SARIF, en español o inglés")
     Container(cli, "CLI aios", "Python 3.11+ · argparse", "aios/cli/main.py + governance.py · ~60 subcomandos")
     Container(mcp, "Servidor MCP aios-mcp", "Python · FastMCP (mcp<2)", "aios/mcp_server.py · 8 herramientas")
     Container(ext, "Extensión VS Code", "TypeScript", "vscode-extension/ · comandos, barra de estado, snippets")
@@ -40,7 +41,9 @@ C4Container
     ContainerDb(reglas, "Reglas como datos", "YAML + Jinja2", "aios/governance/rules · templates · stacks/*/rules.md")
     ContainerDb(estado, "Estado del proyecto", "JSON/JSONL en .aios/", "caché, bitácora de firmas, revisiones, checkpoints")
   }
+  Rel(dev, dowser, "Ejecuta", "terminal · pre-commit")
   Rel(dev, cli, "Ejecuta", "terminal")
+  Rel(cli, dowser, "Usa las mismas reglas", "aios.core.security_gate")
   Rel(dev, ext, "Usa", "VS Code")
   Rel(ext, cli, "execFile (sin shell)")
   Rel(kiro, kirocfg, "Carga")
@@ -57,7 +60,9 @@ C4Component
   title Componentes · CLI aios
   Container_Boundary(core, "aios.core / aios.governance") {
     Component(spec, "Motor de specs", "router · spec_engine · prompt_engine · refine · memory_engine · steering · kiro_bridge", "Modo (BUGFIX/FEATURE/MIGRATION/LEGACY), specs EARS, sesión y handoff")
-    Component(gate, "Security gate", "security_gate · file_scanner · suppressions · compliance", "123 detectores por regex con CWE, timeout por regex, supresiones con vencimiento, mapeo LFPDPPP/PCI/SOX/OWASP")
+    Component(gate, "Security gate", "security_gate · suppressions · staged · compliance", "Junta el motor y las 123 reglas por forma, dice qué no se revisó, aplica supresiones con vencimiento")
+    Component(flow, "Motor de Python", "aios.flow: scan · walker · calls · expressions · attacks · habits", "Sigue los datos de fuera y prueba un ataque contra cada destino, sin ejecutar el programa")
+    Component(limits, "Límites", "boundaries", "Lo que sólo autoriza la persona: carpetas, modelos, servidores, scripts")
     Component(clasif, "Clasificación antes del auto-fix", "ontology · llm_classifier · review · characterization", "Ontología de dominio, LLM opcional, revisión humana con bitácora, huella de API")
     Component(extra, "Analizadores de apoyo", "drift_detector · exfil_detector · runtime_data_scanner · iterative_scanner · ensemble_scanner · dynamic_hooks", "Drift entre copias, exfiltración, PII en datos, saturación multi-estrategia")
     Component(wraps, "Envolturas de escáneres", "semgrep_scan · trivy_scan · checkov_scan · sbom · npm_audit · coverage_gate", "Normalizan herramientas externas a hallazgos AIOS")
@@ -68,14 +73,35 @@ C4Component
   }
   Rel(release, gate, "Corre")
   Rel(release, clasif, "Aplica decisiones humanas y huella de comportamiento")
+  Rel(gate, flow, "Archivos .py")
   Rel(gate, clasif, "Clasifica cada hallazgo")
+  Rel(clasif, limits, "Pide permiso para mandar código")
   Rel(extra, gate, "Comparte supresiones y formato de hallazgo")
   Rel(disc, gate, "Escanea el repo para 01_code_scan")
   Rel(disc, gov, "Mismas apps y TIER que tiers.yaml")
   Rel(spec, stacks, "Detecta stack")
 ```
 
-## 4. Componentes del paquete de gobierno
+## 4. El motor de Python por dentro
+
+```mermaid
+flowchart LR
+  texto["archivos .py"] --> names["names<br/>importaciones y clases"]
+  names --> scan["scan<br/>busca las puertas: rutas, herramientas, consola"]
+  scan --> walker["walker<br/>recorre instrucción por instrucción"]
+  walker --> expr["expressions · calls<br/>qué vale cada cosa, con las funciones de Python de verdad"]
+  expr --> hit{"¿llegó algo de fuera<br/>a un destino?"}
+  hit -- no --> nada["no se reporta"]
+  hit -- sí --> att["attacks<br/>repite el recorrido con cada ataque"]
+  att -- "pasa entero" --> falla["hallazgo con su receta"]
+  att -- "ninguno pasa" --> res["resistió"]
+  scan -. "se acabó el presupuesto de pasos" .-> gap["sin revisar: se dice"]
+```
+
+`library` dice qué funciones son entrada, destino o limpieza. `tests/reality.py` arma programas al azar, los corre de
+verdad y compara con lo que dijo el motor.
+
+## 5. Componentes del paquete de gobierno
 
 ```mermaid
 C4Component
@@ -104,4 +130,5 @@ C4Component
 ## Decisiones
 
 Ver [docs/adr/](../adr/): registro de decisiones (0001), detectores por regex embebidos (0002), reglas de
-organización como datos de ejemplo (0003) y bitácora de firmas encadenada (0004).
+organización como datos de ejemplo (0003), bitácora de firmas encadenada (0004), seguir el dato y probar el ataque (0005)
+y qué puede pedir un proyecto (0006).

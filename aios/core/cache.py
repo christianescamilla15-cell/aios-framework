@@ -34,7 +34,7 @@ def _get_repo_hash(root: Path) -> str:
         )
         diff_stat = result2.stdout.strip() if result2.returncode == 0 else ""
 
-        return hashlib.md5(f"{head}:{diff_stat}".encode()).hexdigest()[:12]
+        return hashlib.sha256(f"{head}:{diff_stat}".encode()).hexdigest()[:12]
     except Exception:
         return str(int(time.time()))
 

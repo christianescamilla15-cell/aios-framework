@@ -43,12 +43,11 @@ from aios.core.compliance import (
     render_compliance_report_html,
     render_compliance_report_pdf,
 )
-from aios.core.security_gate import (
-    scan_directory as _scan_directory,
-    scan_files as _scan_files,
-)
+from aios.cli.dowser import GRAVE, describe, one_line, summary
+from aios.core.security_gate import review, scan_directory as _scan_directory
+from aios.core.staged import NoRepository, staged_copy
 from aios.core.suppressions import (
-    Suppression, add_suppression, load_suppressions, list_expired,
+    Suppression, add_suppression, load_suppressions, list_expired, open_findings,
 )
 from aios.core.trending import build_trending, render_trending_markdown
 from aios.core.prompt_engine import build_execution_prompt
@@ -347,6 +346,8 @@ def cmd_release(args):
             print(f"\n  Top findings:")
             for f in top:
                 print(f"    [{f['severity']:<8}] {f['cwe']} · {f['rule_id']} · {f['file']}:{f['line']}")
+                if f.get("attack"):
+                    print(f"               mandando {one_line(f['attack'], 90)}  →  {one_line(f['result'], 90)}")
 
     skipped = result.get("skipped", 0)
     summary_line = (
@@ -369,8 +370,8 @@ def cmd_release(args):
                 result.get("security", {}).get("top_findings", []),
                 project_name=root.name,
             )
-            if notif and notif.sent:
-                print(f"[notify] Slack alert enviado · {notif.detail}")
+            if notif:
+                print(f"[notify] {'Slack alert enviado' if notif.sent else 'sin aviso'} · {notif.detail}")
         except Exception:  # noqa: BLE001
             pass
         # Es una compuerta: un pipeline debe poder detenerse con el código de salida.
@@ -459,56 +460,41 @@ def cmd_report(args):
 
 
 def cmd_security_scan_staged(args):
-    """Scan solo los archivos provistos (stdin o --files). Exit 1 si
-    hay CRITICAL findings · usado por el pre-commit hook."""
+    """Revisa sólo lo que cambia. Sale con 1 si hay algo CRITICAL; lo usa el gancho de pre-commit."""
     root = get_root(args)
-
-    if args.stdin:
-        files = [line.strip() for line in sys.stdin if line.strip()]
-    elif args.files:
-        files = args.files
+    if args.staged:
+        try:
+            with staged_copy(root) as (copy, files):
+                blocked = _scan_changes(copy, files)
+        except NoRepository as error:
+            print(f"[AIOS/scan-staged] {error}", file=sys.stderr)
+            sys.exit(2)
+    elif args.stdin or args.files:
+        files = [line.strip() for line in sys.stdin if line.strip()] if args.stdin else args.files
+        lost = [name for name in files if not (root / name).is_file()]
+        if lost:
+            print(f"[AIOS/scan-staged] no encontré {', '.join(lost[:5])}: eso no se revisó. Si esto lo corre un gancho, "
+                  "instálalo de nuevo con `aios hook install --name security`", file=sys.stderr)
+        blocked = _scan_changes(root, files)
     else:
-        print("[XX] pasa --stdin o --files <path1> <path2>")
+        print("[XX] pasa --staged, --stdin o --files <path1> <path2>")
         sys.exit(2)
-
-    if not files:
-        print("[AIOS/scan-staged] No files to scan")
-        return
-
-    # v2.1.1 · BUG-004 · advertir sobre scope para evitar confusion con
-    # 'aios release' (que escanea workspace completo)
-    try:
-        import subprocess as _sp
-        total_files_proc = _sp.run(
-            ["git", "ls-files"], capture_output=True, text=True,
-            cwd=str(root), check=False, timeout=5,
-        )
-        if total_files_proc.returncode == 0:
-            total_tracked = len([
-                l for l in total_files_proc.stdout.splitlines() if l.strip()
-            ])
-            if total_tracked > len(files):
-                print(
-                    f"[AIOS/scan-staged] SCOPE · {len(files)} staged files "
-                    f"de {total_tracked} tracked en repo · para scan "
-                    f"completo del workspace usa `aios release`"
-                )
-    except Exception:  # noqa: BLE001
-        pass
-
-    findings = _scan_files(root, files)
-    critical = [f for f in findings if f.severity == "CRITICAL"]
-    high = [f for f in findings if f.severity == "HIGH"]
-
-    print(f"[AIOS/scan-staged] {len(files)} files · "
-          f"{len(findings)} findings ({len(critical)} CRITICAL, {len(high)} HIGH)")
-    for f in critical[:10]:
-        print(f"  [CRITICAL] {f.cwe} · {f.rule_id} · {f.file}:{f.line}")
-    for f in high[:10]:
-        print(f"  [HIGH]     {f.cwe} · {f.rule_id} · {f.file}:{f.line}")
-
-    if critical:
+    if blocked:
         sys.exit(1)
+
+
+def _scan_changes(root: Path, files: list[str]) -> bool:
+    """Muestra lo grave que hay en esos archivos, con el ataque que se probó. True si algo es CRITICAL."""
+    result = review(root, files=files)
+    for note in result.notes:
+        print(f"[AIOS/scan-staged] {note}", file=sys.stderr)
+    found, waived = open_findings(result.findings, root)
+    grave = [f for f in found if f.severity in GRAVE]
+    for f in grave:
+        print("\n".join(describe(f)), end="\n\n")
+    print(f"[AIOS/scan-staged] {summary(grave, 0, result, waived)}")
+    print("[AIOS/scan-staged] Esto es sólo lo que cambia; para el proyecto completo, `aios release`")
+    return any(f.severity == "CRITICAL" for f in found)
 
 
 def cmd_trending(args):
@@ -1339,6 +1325,8 @@ def main():
     # security-scan-staged · para pre-commit hook
     p = sub.add_parser("security-scan-staged",
                        help="Scan archivos especificos (staged) · exit 1 si CRITICAL")
+    p.add_argument("--staged", action="store_true",
+                   help="Lo que está en git add, tal como se va a guardar (no lo que hay en el disco)")
     p.add_argument("--stdin", action="store_true", help="Lee lista de archivos de stdin")
     p.add_argument("--files", nargs="+", help="Lista de archivos relativos al root")
     p.add_argument("--root", default=".")

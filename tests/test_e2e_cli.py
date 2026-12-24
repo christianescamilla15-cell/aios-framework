@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.ejemplos import SHELL
+
 
 def aios(proyecto: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
@@ -66,8 +68,8 @@ def test_tier_classify_explains_the_criteria(proyecto):
 
 
 def test_release_blocks_a_project_with_a_critical_finding(proyecto):
-    (proyecto / "app.py").write_text("import subprocess\n\ndef run(cmd):\n    subprocess.run(cmd, shell=True)\n")
+    (proyecto / "app.py").write_text(SHELL)
     r = aios(proyecto, "release", "--root", ".")
     assert r.returncode == 1
-    assert "STATIC-CMD-SHELL-TRUE" in r.stdout
+    assert "FLOW-COMMAND" in r.stdout
     assert "Ready for release: NO" in r.stdout

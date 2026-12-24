@@ -26,7 +26,8 @@ CASOS = ORACULO["casos"]
 
 
 def _reglas(directorio: Path) -> Counter:
-    return Counter(f.rule_id for f in scan_directory(directorio))
+    # Los detectores por forma; el motor que sigue el dato tiene sus propias pruebas.
+    return Counter(f.rule_id for f in scan_directory(directorio, {**sg.DEFAULT_CONFIG, "python_flow": False}))
 
 
 def _faltantes(esperado: Counter, encontrado: Counter) -> Counter:
@@ -82,6 +83,15 @@ def test_oraculo_sin_duplicados_ni_reglas_inexistentes():
     reglas_oraculo = [c["regla"] for c in CASOS]
     assert len(reglas_oraculo) == len(set(reglas_oraculo))
     assert set(reglas_oraculo) <= reglas_detectores
+
+
+@pytest.mark.parametrize("regla, codigo", [
+    ("STATIC-PICKLE-DESERIALIZATION", "import pickle\npickle.loads(blob)\n"),
+])
+def test_un_archivo_que_no_se_puede_leer_queda_a_cargo_de_la_forma(tmp_path, regla, codigo):
+    """El motor lee programas completos. Si uno no compila, las reglas por forma lo siguen revisando."""
+    (tmp_path / "roto.py").write_text(codigo + "def (:\n", encoding="utf-8")
+    assert regla in {f.rule_id for f in scan_directory(tmp_path)}
 
 
 def test_todo_detector_tiene_al_menos_una_prueba():

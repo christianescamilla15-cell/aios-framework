@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import itertools
 import operator
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import PurePosixPath
@@ -372,7 +373,7 @@ class Expressions:
                 word = fixed.value.decode("latin-1") if isinstance(fixed.value, bytes) else fixed.value
                 if isinstance(word, str) and 0 < len(word) <= 80:
                     self.words.setdefault(word)
-                    self.ask(dirt_of(dirty), word)
+                    self.ask(dirt_of(dirty), *_as_sent(word))
                 elif isinstance(word, int) and not isinstance(word, bool) and abs(word) < 10**9:
                     # `int(dato) > 5` o `len(dato) == 5`
                     self.ask(dirt_of(dirty), str(word), str(word + 1), str(word - 1), "1" * word if word <= 60 else None)
@@ -384,7 +385,7 @@ class Expressions:
             return
         named = [k for k, _ in content.items] if isinstance(content, DictCell) else [
             a.value for item in content.items for a in item if isinstance(a, Known)]
-        self.ask(dirt_of(needle), *(str(n) for n in named[:8] if isinstance(n, (str, int))))
+        self.ask(dirt_of(needle), *(text for n in named[:8] if isinstance(n, (str, int)) for text in _as_sent(str(n))))
         self.blame(dirt_of(needle), getattr(needle, "value", None) in named)
 
     # ── Colecciones ───────────────────────────────────────────────────────────────────────────────────
@@ -562,6 +563,7 @@ class Expressions:
             try:
                 return self.lift(alt.value[key.value], _part(alt.dirt), st)
             except (IndexError, KeyError, TypeError) as error:
+                self.blame(alt.dirt, "falta")
                 raise Stop from error
         if isinstance(alt, Ref):
             return self._item_of(alt, key, st)
@@ -578,9 +580,10 @@ class Expressions:
             if isinstance(key, Known) and isinstance(key.value, int):
                 if -len(content.items) <= key.value < len(content.items) and content.rest is None:
                     return content.items[key.value]
-                if content.rest is None:
+                if content.rest is None and not (self.free and first_dirt(content.items)):
+                    self.blame(first_dirt(content.items), "falta")      # `"abcd".split("/")[2]` no existe; con otro texto, sí
                     raise Stop
-                if not self.free and len(content.rest) == 1 and isinstance(content.rest[0], Known) and content.rest[0].dirt:
+                if content.rest and not self.free and len(content.rest) == 1 and isinstance(content.rest[0], Known) and content.rest[0].dirt:
                     return self.typed(content.rest[0].dirt.at(slot(key)))       # `sys.argv[1]` no es `sys.argv[2]`
             return join(*content.items, content.rest) if content.items or content.rest else NOTHING
         if isinstance(content, DictCell):
@@ -694,6 +697,15 @@ class Expressions:
 
 _OBJECT_METHODS = {"get", "getlist", "get_all", "getall", "keys", "values", "items", "to_dict", "pop", "copy", "decode", "read",
                    "update", "setdefault", "append", "extend", "dict", "model_dump", "json"}
+
+
+_HOST = re.compile(r"[\w-]+(\.[\w-]+)+")
+
+
+def _as_sent(word: str) -> tuple[str, ...]:
+    """Lo que hay que mandar para que el código vea esa palabra. Si parece un servidor, quizá la saca de una dirección:
+    `urlsplit(destino).hostname == "tienda.example"`."""
+    return (word, f"https://{word}") if _HOST.fullmatch(word) else (word,)
 
 
 def _part(dirt: Optional[Dirt]) -> Optional[Dirt]:

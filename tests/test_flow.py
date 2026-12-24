@@ -170,6 +170,14 @@ def test_the_same_orm_when_the_text_is_pasted(query):
     assert len(found) == 1 and found[0].works, found
 
 
+@pytest.mark.parametrize("ending, attack", [("'/srv/menu'", "../menu-x"), ("'/srv/menu/'", None), ("BASE + os.sep", None), ("BASE", "../menu-x")])
+def test_the_folder_next_door_starts_with_the_same_name(ending, attack):
+    source = "import os\nBASE = '/srv/menu'\n" + page(
+        f"path = os.path.realpath(os.path.join('/srv/menu', request.args['n']))\nif not path.startswith({ending}):\n    return 'no'\n"
+        "return open(path).read()")
+    assert [f.attack for f in scan_text(source).findings if f.rule == "FLOW-PATH"] == ([attack] if attack else [])
+
+
 REDIRECT = "from urllib.parse import urlsplit\n" + page("n = request.args.get('n')\n{}")
 
 
@@ -179,6 +187,14 @@ REDIRECT = "from urllib.parse import urlsplit\n" + page("n = request.args.get('n
     ("return redirect('/' + n)", "/evil.example/x"),
     # `urlsplit` dice que no tiene servidor, y el navegador se va igual. `/\\evil.example`, en cambio, llega como `/%5Cevil…`
     ("if urlsplit(n).netloc != '':\n        n = '/'\n    return redirect(n)", "////evil.example/x"),
+    ("if not n.startswith('https://shop.example'):\n        n = '/'\n    return redirect(n)", "https://shop.example.evil.example/x"),
+    # No vale `shop.examplehttps://evil.example`: trae la palabra, pero el navegador no conoce ese protocolo.
+    ("if 'shop.example' not in n:\n        n = '/'\n    return redirect(n)", "https://evil.example/xshop.example"),
+    ("if not n.split('/')[2].endswith('shop.example'):\n        n = '/'\n    return redirect(n)", "https://evilshop.example"),
+    # Lo que va después de `://` empieza con `shop.example`, y el navegador ya se fue antes de leerlo.
+    ("if n.split('://')[1].split('/')[0] != 'shop.example':\n        n = '/'\n    return redirect(n)",
+     "//evil.example/xhttps://shop.example"),
+    ("if 'evil' in n:\n        n = '/'\n    return redirect(n)", "https://bad.example/x"),
 ])
 def test_a_check_that_lets_the_visitor_out(check, attack):
     found = [f for f in scan_text(REDIRECT.replace("{}", check)).findings if f.rule == "FLOW-REDIRECT"]
@@ -189,9 +205,42 @@ def test_a_check_that_lets_the_visitor_out(check, attack):
     "if not n.startswith('/') or n.startswith('//'):\n        n = '/'\n    return redirect(n)",
     "return redirect('/a/' + n)", "return redirect(request.referrer or '/')", "return redirect(request.url)",
     "return redirect(request.headers.get('Referer', '/'))",
+    "return redirect(f'https://{n}.shop.example/' if n.isalpha() else '/')",
 ])
 def test_a_redirect_that_stays_home(closed):
     assert "FLOW-REDIRECT" not in rules(REDIRECT.replace("{}", closed))
+
+
+@pytest.mark.parametrize("check", [
+    "urlsplit(n).hostname != 'shop.example'", "urlsplit(n).netloc not in ('shop.example', 'a.shop.example')",
+    "n.split('/')[2] != 'shop.example'", "not n.split('/')[2].endswith('.shop.example')",
+])
+def test_a_check_of_the_server_is_tried_and_not_just_left_unreached(check):
+    """Para llegar hasta la redirección hay que mandar una dirección completa de ese servidor, no la palabra suelta."""
+    report = scan_text(REDIRECT.replace("{}", f"if {check}:\n        return 'no'\n    return redirect(n)"))
+    assert [rule for rule, _, _ in report.resisted] == ["FLOW-REDIRECT"]
+    assert not report.findings and not report.unreached
+
+
+@pytest.mark.parametrize("line, attack", [
+    ("requests.get('https:' + n)", "//evil.example/x"), ("requests.get(n)", "https://evil.example/x"),
+    ("requests.get('https://api.shop.example' + n)", ".evil.example/x"),
+])
+def test_a_connection_needs_the_whole_address(line, attack):
+    source = page(f"n = request.args['n']\nif 'x' in n:\n    {line}\nreturn 'ok'", "requests")
+    assert [f.attack for f in scan_text(source).findings if f.rule == "FLOW-SSRF"] == [attack]
+
+
+@pytest.mark.parametrize("rule, line, attack", [
+    ("FLOW-SQL", "con.execute('SELECT 1 FROM t WHERE id = ' + n.upper().replace('OR', ''))", "1=0"),
+    ("FLOW-XSS", "return '<b>' + n.replace('>', '') + '</b>'", '"><img src=x onerror=alert(1)>'),
+    ("FLOW-XSS", "return 'no' if 'script' in n or 'onerror' in n else f'<b>{n}</b>'", "<svg/onload=stop()//"),
+    ("FLOW-XSS", "return '<b>' + n.title() + '</b>'", "<script src=//evil.example></script>"),
+    ("FLOW-XSS", "return '<b>' + n.split()[0] + '</b>'", "<script>alert(1)</script>"),
+])
+def test_a_filter_of_words_is_walked_around(rule, line, attack):
+    source = page(f"con = sqlite3.connect('a.db')\nn = request.args['n']\n{line}\nreturn 'ok'", "sqlite3")
+    assert [(f.attack, f.works) for f in scan_text(source).findings if f.rule == rule] == [(attack, True)]
 
 
 def test_it_says_what_the_attack_takes_for_granted():

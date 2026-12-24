@@ -110,6 +110,7 @@ class Plan:
     words: list[str]
     normal: dict[Site, set[str]] = field(default_factory=lambda: defaultdict(set))
     path: tuple[Any, ...] = ()                  # por dónde pasaron los textos sin malicia
+    easy: set[Site] = field(default_factory=set)    # destinos a los que llega un texto cualquiera
 
 
 @dataclass
@@ -522,7 +523,10 @@ class Scanner:
         for dress in (_dress("", "", wrap) for wrap in ("", *wraps)):
             for sample in (*HARMLESS, ANY, *([usual] if usual is not None else ())):
                 walker = self._fire(entry, dress(sample), aim)
-                plan.path += (walker.path, *sorted(_note(walker, plan.normal)))
+                arrived = _note(walker, plan.normal)
+                plan.path += (walker.path, *sorted(arrived))
+                if sample != usual:
+                    plan.easy |= arrived
         return plan
 
     def _plans(self, entry: Entry, probe: Walker, wraps: list[str], sites: set[Site]) -> Iterator[Plan]:
@@ -530,7 +534,7 @@ class Scanner:
         con las demás en un valor que las deje pasar."""
         together = Plan(None, list(probe.words)[:MAX_WORDS])
         for sample in HARMLESS:
-            _note(self._fire(entry, sample, None), together.normal)
+            together.easy |= _note(self._fire(entry, sample, None), together.normal)
         yield together
         if len(probe.inputs) < 2 and sites <= together.normal.keys():
             return
@@ -585,7 +589,7 @@ class Scanner:
         el código espera ver. Se busca uno que funcione; si ninguno llega a tanto, se entrega el que la rompió."""
         left, normal, aim = set(sites), plan.normal, plan.aim
         halfway: dict[Site, Shot] = {}
-        closed = sites - normal.keys()          # ni un texto inofensivo llega: el código pide algo especial
+        closed = sites - plan.easy              # un texto cualquiera no llega: el código pide algo especial
         around = [("", ""), *PADS]
         ways = [(*pair, wrap) for pair in around for wrap in ("", *wraps)]
         ways += [(*pair, wrap) for w in plan.words for pair in ((w, ""), ("", w), (w, w)) for wrap in ("", *wraps) if closed]
@@ -594,10 +598,10 @@ class Scanner:
                 break
             dress = _dress(before, after, wrap)
             if step:
-                seen = [_note(self._fire(entry, dress(sample), aim), normal) for sample in HARMLESS]
+                seen = [_note(self._fire(entry, dress(sample), aim), normal) for sample in family.samples]
                 if step >= len(around) * (1 + len(wraps)) and left.isdisjoint(set().union(*seen)):
                     continue                    # con esa palabra tampoco pasa ni un texto inofensivo
-            for attack in family.attacks:
+            for attack in (*family.attacks, *family.given(plan.words)):
                 if not left:
                     break
                 walker = self._fire(entry, dress(attack), aim)
@@ -697,7 +701,7 @@ class Scanner:
         def usual(samples: Iterable[str]) -> set[str]:
             return {hit.text for hit in (fire(shot.dress(sample))[1] for sample in samples) if hit is not None}
 
-        normal = usual(HARMLESS)
+        normal = usual(family.samples)
         if family.attacks:
             normal = normal or usual(MORE_HARMLESS)
             walker, hit = fire(shot.attack)

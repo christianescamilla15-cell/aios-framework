@@ -14,6 +14,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Hashable, Iterable
 from html.parser import HTMLParser
+from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from .values import parse
@@ -101,8 +102,9 @@ class _Tags(HTMLParser):
                       if k in ("href", "src", "action") and v and re.match(r"\s*\w+:", v))
         self.shape.append((tag, tuple(k for k, _ in attrs), links))
         self.last = tag
-        self.runs = self.runs or any(v and "alert(1)" in v and (k.startswith("on") or "javascript" in links)
-                                     for k, v in attrs)
+        self.runs = self.runs or any(v and ("alert(1)" in v or v.startswith("stop()//")) and
+                                     (k.startswith("on") or "javascript" in links) for k, v in attrs)
+        self.runs = self.runs or tag == "script" and _HIS.fullmatch(url_shape(dict(attrs).get("src") or "")[1]) is not None
 
     def handle_data(self, data):
         self.runs = self.runs or self.last == "script" and "alert(1)" in data
@@ -280,15 +282,22 @@ def html_works(text: str, _normal: Iterable[str]) -> bool:
 
 
 # `https://bueno` + `.evil.example` sí le pertenece a quien ataca; `https://.evil.example` no lleva a ningún lado.
-_HIS = re.compile(r"([\w-]+\.)*evil\.example")
+# Tampoco `evil.bueno.example`, que es de `bueno.example`; `evilbueno.example`, en cambio, lo registra cualquiera.
+_HIS = re.compile(r"([\w-]+\.)*(evil|bad)[\w-]*\.((com|co|org|net|gob|gov|edu|ac)\.)?[a-z]+")
+_OWNED = re.compile(r"[\w-]+\.((com|co|org|net|gob|gov|edu|ac)\.)?[a-z]+$")       # lo que se registra: `bueno.com.mx`
 
 
 def url_works(text: str, _normal: Iterable[str]) -> bool:
-    return _HIS.fullmatch(url_shape(text)[-1]) is not None
+    """Quien se conecta es una biblioteca, que pide la dirección completa: `//evil.example` y `buenohttps://…` le dan error."""
+    scheme, host = url_shape(text)
+    return scheme in ("http", "ftp") and _HIS.fullmatch(host) is not None
 
 
 def redirect_works(text: str, _normal: Iterable[str]) -> bool:
-    return _HIS.fullmatch(redirect_shape(text)[-1]) is not None
+    """El navegador completa `//evil.example` con el protocolo de la página, pero con `buenohttps://evil.example` no va a
+    ningún lado: para él, `buenohttps` es un protocolo que no conoce."""
+    scheme, host = redirect_shape(text)
+    return scheme in ("http", "") and _HIS.fullmatch(host) is not None
 
 
 def ldap_works(text: str, _normal: Iterable[str]) -> bool:
@@ -307,19 +316,29 @@ class Family:
     """Un destino peligroso: cómo se llama la falla, qué tan grave es, qué se intenta y cómo se mide."""
 
     def __init__(self, rule: str, cwe: int, severity: str, shape: Callable[[str], Hashable],
-                 attacks: tuple[str, ...] = (), works: Works = _always, harmless_shapes: tuple[Hashable, ...] = ()):
+                 attacks: tuple[str, ...] = (), works: Works = _always, harmless_shapes: tuple[Hashable, ...] = (),
+                 samples: tuple[str, ...] = HARMLESS):
         self.rule, self.cwe, self.severity, self.shape = rule, cwe, severity, shape
         self.attacks = attacks
         self.works = works
         self.harmless_shapes = harmless_shapes
+        self.samples = samples                  # para saber si, pegado a una palabra, algo así pasa la revisión
 
     def breaks(self, attacked: str, normal: set[Hashable]) -> bool:
         shape = self.shape(attacked)
         return shape not in normal and shape not in self.harmless_shapes
 
+    def given(self, _words: Iterable[str]) -> tuple[str, ...]:
+        """Ataques que salen de lo que el propio código compara."""
+        return ()
+
 
 class _PathFamily(Family):
     """Salirse de la carpeta es la falla; entrar a una subcarpeta, no."""
+
+    def given(self, words: Iterable[str]) -> tuple[str, ...]:
+        """`ruta.startswith("/srv/menu")` también lo cumple `/srv/menu-viejo`, que es otra carpeta."""
+        return tuple(f"../{posixpath.basename(word)}-x" for word in words if word.startswith("/") and posixpath.basename(word))
 
     def breaks(self, attacked: str, normal: set[Hashable]) -> bool:
         path = posixpath.normpath(attacked)
@@ -332,10 +351,22 @@ class _PathFamily(Family):
         return folder != "/" and path != folder and not path.startswith(f"{folder}/")
 
 
+class _ServerFamily(Family):
+    """Ir a otro servidor es la falla; ir a otro del mismo dueño, no: `loquesea.bueno.example`."""
+
+    def breaks(self, attacked: str, normal: set[Hashable]) -> bool:
+        def owner(shape: Any) -> Optional[str]:
+            found = _OWNED.search(shape[1])
+            return found[0] if found else None
+
+        mine = owner(self.shape(attacked))
+        return super().breaks(attacked, normal) and (mine is None or {mine} != {owner(shape) for shape in normal})
+
+
 FAMILIES: dict[str, Family] = {f.rule: f for f in (
     Family("FLOW-SQL", 89, "CRITICAL", sql_shape,
            ("' OR '1'='1", "1 OR 1=1", '" OR "1"="1', "' OR 1=1--", "1) OR (1=1", "') OR ('1'='1", "'OR'1'='1", "'/**/OR/**/1=1--",
-            "1/**/OR/**/1=1", "'='", '"="', "1=1", "1 OR 1"), sql_works),
+            "1/**/OR/**/1=1", "'='", '"="', "1=0", "1 OR 1"), sql_works),      # `id = 1=0`: todos menos el 1
     Family("FLOW-COMMAND", 78, "CRITICAL", shell_shape,
            (";id;", "$(id)", "`id`", "';id;'", '";id;"', "|id;", "&id&", "\nid\n", "'$(id)'", "';id #", '";id #'), shell_works),
     _PathFamily("FLOW-PROGRAM", 78, "CRITICAL", path_shape, ("../../../../../../bin/sh", "/bin/sh"), path_works),
@@ -350,17 +381,22 @@ FAMILIES: dict[str, Family] = {f.rule: f for f in (
                 path_works),
     Family("FLOW-XSS", 79, "HIGH", html_shape,
            ("<script>alert(1)</script>", '"><img src=x onerror=alert(1)>', "'><img src=x onerror=alert(1)>",
-            '" onfocus="alert(1)', "' onfocus='alert(1)", "javascript:alert(1)", "<img src=x onerror=alert(1)>"), html_works),
-    Family("FLOW-SSRF", 918, "HIGH", url_shape,
-           ("evil.example/x", ".evil.example/x", "@evil.example/x", "https://evil.example/x", "//evil.example/x"), url_works),
+            '" onfocus="alert(1)', "' onfocus='alert(1)", "javascript:alert(1)", "<img src=x onerror=alert(1)>",
+            "<svg/onload=stop()//",             # corto, sin espacios, y lo cierra el `>` que siga en la página
+            "<script src=//evil.example></script>"), html_works),       # no le importan las mayúsculas
+    _ServerFamily("FLOW-SSRF", 918, "HIGH", url_shape,
+                  ("evil.example/x", ".evil.example/x", "@evil.example/x", "https://evil.example/x", "//evil.example/x",
+                   "https://bad.example/x", "https://evil"), url_works,      # `https://evil` + `bueno.example`
+                  samples=(*HARMLESS, "https://abcd")),
     Family("FLOW-XXE", 611, "HIGH", exact),
     Family("FLOW-LDAP", 90, "HIGH", ldap_shape, ("*)(uid=*", "*", "x)(|(uid=*", "*))(|(uid=*"), ldap_works),
     Family("FLOW-XPATH", 643, "HIGH", xpath_shape,
            ("' or '1'='1", "'or'1'='1", '" or "1"="1', "1 or 1=1", "'] | //*['"), xpath_works),
-    Family("FLOW-REDIRECT", 601, "MEDIUM", redirect_shape,
-           ("evil.example/x", ".evil.example/x", "@evil.example/x", "https://evil.example/x", "/evil.example/x", "//evil.example/x",
-            "////evil.example/x", "https:///evil.example/x"), redirect_works,
-           harmless_shapes=(("", ""),)),       # se queda en el mismo sitio
+    _ServerFamily("FLOW-REDIRECT", 601, "MEDIUM", redirect_shape,
+                  ("evil.example/x", ".evil.example/x", "@evil.example/x", "https://evil.example/x", "/evil.example/x", "//evil.example/x",
+                   "////evil.example/x", "https:///evil.example/x", "https://bad.example/x", "https://evil"), redirect_works,
+                  harmless_shapes=(("", ""),),        # se queda en el mismo sitio
+                  samples=(*HARMLESS, "https://abcd")),
     Family("FLOW-SESSION", 501, "LOW", exact),
 )}
 

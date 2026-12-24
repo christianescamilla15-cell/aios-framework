@@ -181,6 +181,8 @@ def _sql_parses(text: str) -> bool:
     plain = re.sub(r"(?i)\bilike\b", "LIKE", re.sub(r"%\(\w+\)s|%s", "?", re.sub(r"::\w+", "", text)))
     try:
         with contextlib.closing(sqlite3.connect(":memory:")) as con:
+            # Base vacía en memoria, y EXPLAIN no ejecuta la frase: aquí lo peligroso es justo lo que se quiere leer.
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
             con.execute("EXPLAIN " + plain)
     except sqlite3.Error as error:
         return not re.search(r"syntax error|unrecognized token|incomplete input|one statement", str(error))

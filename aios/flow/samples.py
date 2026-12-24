@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
+import importlib
 import re
 from typing import Any, Iterable, Optional
 
-try:
-    from re import _parser as parser            # type: ignore[attr-defined]
-except ImportError:                             # pragma: no cover
-    import sre_parse as parser
+parser: Any = importlib.import_module("re._parser")     # cómo lee Python una expresión regular, ya partida en piezas
 
 # De todo un poco: un número, una fecha, un correo, una dirección, un archivo, un identificador. Vacío, porque una entrada
 # también puede faltar.

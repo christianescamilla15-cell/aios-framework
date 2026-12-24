@@ -443,7 +443,7 @@ class Scanner:
             if entry.kind == "page":
                 self._page(walker, frame)
         except Stop:
-            pass
+            pass                                # el programa terminó por este camino, y eso también es un resultado
         except (OutOfSteps, RecursionError):
             self._unfinished(entry)
         self.work += walker.steps

@@ -435,6 +435,7 @@ class Judge:
                 return real(text, {"__builtins__": {"exit": sys.exit, "len": len}})
             except SystemExit:
                 self.seen.append(True)
+                return None
         return run
 
     def attack(self, texts: dict[str, str]) -> bool:

@@ -10,7 +10,8 @@ const start = (async () => {
 })();
 start.then(() => postMessage({ ready: true }), (error) => postMessage({ failed: String(error) }));
 
-addEventListener('message', async ({ data }) => {
+addEventListener('message', async ({ data, origin }) => {
+  if (origin) return;                       // sólo le habla la página que abrió este hilo, y sus mensajes llegan sin origen
   const judge = await start;
   try {
     postMessage({ id: data.id, answer: JSON.parse(judge[data.call](...data.with)) });

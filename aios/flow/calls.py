@@ -8,16 +8,13 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any, Optional
 
 from . import library as lib
 from .samples import example
 from .values import (CONDITION, NONE, NOTHING, NUMBER, PLACE, Bound, Class, DictCell, Dirt, Func, Hostile, Known, ListCell, Module,
                      ObjCell, Ref, State, Stop, Unknown, Value, alike, dirt_of, first_dirt, hashable, join, join_states,
                      known, slot, strongest)
-
-if TYPE_CHECKING:
-    from .walker import Walker
 
 Kwargs = dict[str, Value]
 
@@ -42,7 +39,7 @@ _XML_READERS = {f"{m}.{f}" for m, fs in {
 class Calls:
     """Se mezcla con `Walker`."""
 
-    def ev_Call(self: "Walker", node: ast.Call, st: State) -> Value:
+    def ev_Call(self, node: ast.Call, st: State) -> Value:
         callee = self.ev(node.func, st)
         args, kwargs = self.arguments(node, st)
         self.line = node.lineno
@@ -56,7 +53,7 @@ class Calls:
             raise Stop
         return join(*out)
 
-    def arguments(self: "Walker", node: ast.Call, st: State) -> tuple[list[Value], Kwargs]:
+    def arguments(self, node: ast.Call, st: State) -> tuple[list[Value], Kwargs]:
         args: list[Value] = []
         for each in node.args:
             if isinstance(each, ast.Starred):
@@ -80,7 +77,7 @@ class Calls:
                     kwargs["**"] = join(kwargs.get("**"), (alt,))
         return args, kwargs
 
-    def call(self: "Walker", alt: Any, args: list[Value], kwargs: Kwargs, node: ast.Call, st: State) -> Value:
+    def call(self, alt: Any, args: list[Value], kwargs: Kwargs, node: ast.Call, st: State) -> Value:
         if isinstance(alt, Func):
             return self.invoke(alt, args, kwargs, st)
         if isinstance(alt, Class):
@@ -93,7 +90,7 @@ class Calls:
 
     # ── Código propio ─────────────────────────────────────────────────────────────────────────────────
 
-    def invoke(self: "Walker", func: Func, args: list[Value], kwargs: Kwargs, st: State) -> Value:
+    def invoke(self, func: Func, args: list[Value], kwargs: Kwargs, st: State) -> Value:
         from .walker import MAX_DEPTH, TIRED, Frame
 
         dirt = first_dirt([*args, *kwargs.values()])
@@ -132,7 +129,7 @@ class Calls:
         self.walked[same] = (out, given)
         return out
 
-    def _leave(self: "Walker", func: Func, out: Value, held: dict[int, Any], quiet: bool, st: State) -> dict[int, Any]:
+    def _leave(self, func: Func, out: Value, held: dict[int, Any], quiet: bool, st: State) -> dict[int, Any]:
         """Al salir de una función se olvida lo que sólo existía adentro, y si no leyó ni alcanzó nada, se recuerda."""
         given = self.reachable([out], st)
         if len(st.heap) - len(held) > 40:
@@ -144,7 +141,7 @@ class Calls:
             self.project.inert.setdefault(id(func.node), (out, given))
         return given
 
-    def bind(self: "Walker", func: Func, args: list[Value], kwargs: Kwargs, st: State) -> dict[str, Value]:
+    def bind(self, func: Func, args: list[Value], kwargs: Kwargs, st: State) -> dict[str, Value]:
         spec = func.node.args
         given = [(func.bound,), *args] if func.bound is not None else list(args)
         names = [a.arg for a in (*spec.posonlyargs, *spec.args)]
@@ -166,11 +163,11 @@ class Calls:
                 DictCell(tuple((k, v) for k, v in kwargs.items() if k not in known_names), loose), st)
         return env
 
-    def typed_from(self: "Walker", alt: Any, name: str) -> Value:
+    def typed_from(self, alt: Any, name: str) -> Value:
         dirt = dirt_of(alt)
         return self.typed(dirt.at(f".{name}")) if dirt is not None and dirt.sent else (alt,)
 
-    def create(self: "Walker", cls: Class, args: list[Value], kwargs: Kwargs, st: State) -> Value:
+    def create(self, cls: Class, args: list[Value], kwargs: Kwargs, st: State) -> Value:
         if any("Enum" in name for name in cls.external_bases()):
             return self._enum(cls, args)
         value = self.new(ObjCell(cls), st)
@@ -198,10 +195,10 @@ class Calls:
 
     # ── Métodos ───────────────────────────────────────────────────────────────────────────────────────
 
-    def method(self: "Walker", value: Value, attr: str, args: list[Value], kwargs: Kwargs, node: Any, st: State) -> Value:
+    def method(self, value: Value, attr: str, args: list[Value], kwargs: Kwargs, node: Any, st: State) -> Value:
         return join(*(self._method(alt, attr, args, kwargs, node, st) for alt in value))
 
-    def _method(self: "Walker", owner: Any, attr: str, args: list[Value], kwargs: Kwargs, node: Any, st: State) -> Value:
+    def _method(self, owner: Any, attr: str, args: list[Value], kwargs: Kwargs, node: Any, st: State) -> Value:
         if isinstance(owner, Known):
             if isinstance(owner.value, (str, bytes)):
                 return self._text_method(owner, attr, args, kwargs, node, st)
@@ -217,7 +214,7 @@ class Calls:
             return self._model_method(owner, content, attr, args, kwargs, node, st)
         return NOTHING
 
-    def _text_method(self: "Walker", owner: Known, attr: str, args: list[Value], kwargs: Kwargs, node: Any,
+    def _text_method(self, owner: Known, attr: str, args: list[Value], kwargs: Kwargs, node: Any,
                      st: State) -> Value:
         dirt = first_dirt([(owner,), *args, *kwargs.values()])
         if attr in _COMPARED:
@@ -240,7 +237,7 @@ class Calls:
         return self.compute(lambda text, *a, **k: getattr(text, attr)(*a, **k), [(owner,), *args], kwargs, st,
                             keep_free=attr in ("encode", "decode", "strip", "lstrip", "rstrip"))
 
-    def _join_text(self: "Walker", glue: Known, parts: Value, st: State) -> Value:
+    def _join_text(self, glue: Known, parts: Value, st: State) -> Value:
         items, exact = self.elements(parts, st)
         out: Value = known(type(glue.value)())
         for i, item in enumerate(items if exact else items * 2):
@@ -252,7 +249,7 @@ class Calls:
             out = self.binary(ast.Add(), out, texts, st)
         return out
 
-    def _format_text(self: "Walker", template: Known, args: list[Value], kwargs: Kwargs, st: State) -> Value:
+    def _format_text(self, template: Known, args: list[Value], kwargs: Kwargs, st: State) -> Value:
         dirts: list[Dirt] = [template.dirt] if template.dirt else []
 
         def simple(value: Value) -> Any:
@@ -277,7 +274,7 @@ class Calls:
         dirt = strongest(dirts)
         return known(text, replace(dirt, free=False) if dirt else None)
 
-    def _known_method(self: "Walker", owner: Known, attr: str, args: list[Value], kwargs: Kwargs, st: State) -> Value:
+    def _known_method(self, owner: Known, attr: str, args: list[Value], kwargs: Kwargs, st: State) -> Value:
         value = owner.value
         dirt = first_dirt([(owner,), *args])
         if value is None:
@@ -304,7 +301,7 @@ class Calls:
             return self.compute(lambda v, *a: getattr(v, attr)(*a), [(owner,), *args], {}, st)
         return (Unknown("", dirt),)
 
-    def _regex(self: "Walker", fn: str, args: list[Value], kwargs: Kwargs, st: State) -> Value:
+    def _regex(self, fn: str, args: list[Value], kwargs: Kwargs, st: State) -> Value:
         """Las expresiones regulares se ejecutan, salvo las que podrían no terminar."""
         dirt = first_dirt([*args, *kwargs.values()])
         if any(isinstance(a, Known) and lib.runs_long(a.value) for a in args[0]) if args else True:
@@ -315,7 +312,7 @@ class Calls:
             self.ask(dirt, *(example(a.value) for a in args[0] if isinstance(a, Known)))
         return self.compute(getattr(re, fn), args, kwargs, st)
 
-    def _hostile_method(self: "Walker", owner: Hostile, attr: str, args: list[Value], kwargs: Kwargs, node: Any,
+    def _hostile_method(self, owner: Hostile, attr: str, args: list[Value], kwargs: Kwargs, node: Any,
                         st: State) -> Value:
         one: Value = (owner,)
         if owner.kind == "file":
@@ -337,7 +334,7 @@ class Calls:
             return one
         return self._text_method(self.written(owner), attr, args, kwargs, node, st)
 
-    def _list_method(self: "Walker", ref: Ref, content: ListCell, attr: str, args: list[Value], st: State) -> Value:
+    def _list_method(self, ref: Ref, content: ListCell, attr: str, args: list[Value], st: State) -> Value:
         items, rest = list(content.items), content.rest
         out: Value = NONE
         fixed = args[0][0].value if args and len(args[0]) == 1 and isinstance(args[0][0], Known) else None
@@ -372,7 +369,7 @@ class Calls:
         st.heap[ref.cell] = ListCell(tuple(items), rest, content.kind)
         return out
 
-    def _dict_method(self: "Walker", ref: Ref, content: DictCell, attr: str, args: list[Value], kwargs: Kwargs,
+    def _dict_method(self, ref: Ref, content: DictCell, attr: str, args: list[Value], kwargs: Kwargs,
                      st: State) -> Value:
         if attr in ("get", "pop", "setdefault") and args:
             default = args[1] if len(args) > 1 else NONE
@@ -413,7 +410,7 @@ class Calls:
             return NONE
         return self.new(content, st) if attr == "copy" else NOTHING
 
-    def _model_method(self: "Walker", ref: Ref, content: ObjCell, attr: str, args: list[Value], kwargs: Kwargs, node: Any,
+    def _model_method(self, ref: Ref, content: ObjCell, attr: str, args: list[Value], kwargs: Kwargs, node: Any,
                       st: State) -> Value:
         kind = content.name.removesuffix("()")
         if kind in _BUFFERS:
@@ -441,7 +438,7 @@ class Calls:
         owner = f"{kind}()" if kind else "?"
         return self.external(Unknown(f"{owner}.{attr}"), args, kwargs, node, st)
 
-    def _config_method(self: "Walker", ref: Ref, content: ObjCell, attr: str, args: list[Value], kwargs: Kwargs,
+    def _config_method(self, ref: Ref, content: ObjCell, attr: str, args: list[Value], kwargs: Kwargs,
                        st: State) -> Value:
         names = [a[0].value if len(a) == 1 and isinstance(a[0], Known) else None for a in args[:2]]
         if attr == "set" and len(args) == 3:
@@ -454,7 +451,7 @@ class Calls:
 
     # ── Bibliotecas ───────────────────────────────────────────────────────────────────────────────────
 
-    def external(self: "Walker", callee: Unknown, args: list[Value], kwargs: Kwargs, node: ast.Call, st: State) -> Value:
+    def external(self, callee: Unknown, args: list[Value], kwargs: Kwargs, node: ast.Call, st: State) -> Value:
         name = callee.name.replace("random.Random()", "random")
         if name in lib.NEVER_RETURN:
             raise Stop
@@ -494,7 +491,7 @@ class Calls:
             return self._pure(name, args, kwargs, st)
         return self._unknown_result(name, args, kwargs)
 
-    def _chosen(self: "Walker", name: str, value: Value) -> Value:
+    def _chosen(self, name: str, value: Value) -> Value:
         """Quien ataca manda el texto ya codificado para que, al decodificarse, dé justo lo que quiere. En la primera
         pasada basta con saber que se puede; después se manda codificado y se decodifica de verdad."""
         wants_bytes = name.startswith(("base64.", "binascii.", "bytes.", "zlib.", "gzip."))
@@ -508,7 +505,7 @@ class Calls:
             out.append(Known(text, dirt_of(alt)))
         return tuple(out)
 
-    def _pure(self: "Walker", name: str, args: list[Value], kwargs: Kwargs, st: State) -> Value:
+    def _pure(self, name: str, args: list[Value], kwargs: Kwargs, st: State) -> Value:
         if name in ("str", "pathlib.Path", "pathlib.PurePath") or name.startswith("os.path.") or "safe_join" in name:
             args = [tuple(self.text(a, st) if not (isinstance(a, Known) and isinstance(a.value, (bytes, PurePosixPath, int)))
                           and not isinstance(a, Ref) or name == "str" and not isinstance(a, Known) else a for a in v)
@@ -523,7 +520,7 @@ class Calls:
                            keep_free=name in ("str", "bytes"))
         return NUMBER if name in lib.COUNTS and out == NOTHING else out
 
-    def _unknown_result(self: "Walker", name: str, args: list[Value], kwargs: Kwargs) -> Value:
+    def _unknown_result(self, name: str, args: list[Value], kwargs: Kwargs) -> Value:
         """De una función que no se conoce se supone lo peor: que devuelve lo que recibió. Salvo si por su nombre consulta o
         guarda, porque entonces lo que devuelve es otra cosa."""
         last = name.rsplit(".", 1)[-1]
@@ -540,7 +537,7 @@ class Calls:
             return (Unknown(f"{name}()", replace(dirty.dirt, kind="about") if asked else None),)
         return (replace(dirty, dirt=replace(dirty.dirt, free=False, guess=dirty.dirt.guess or f"{name.lstrip('?.')}()")),)
 
-    def _sql_piece(self: "Walker", value: Value, st: State) -> Value:
+    def _sql_piece(self, value: Value, st: State) -> Value:
         """`text(…)`: una consulta completa se juzga al ejecutarla. Un pedazo, aquí, porque luego se pierde dentro de otra."""
         whole = tuple(a for a in value if not isinstance(a, Known) or not isinstance(a.value, str)
                       or lib.SQL_STATEMENT.match(a.value))
@@ -549,7 +546,7 @@ class Calls:
             self.sink("FLOW-SQL", (0,), [pieces], {}, st)
         return join(whole, NOTHING if pieces else None)
 
-    def _source(self: "Walker", name: str, args: list[Value], st: State) -> Optional[Value]:
+    def _source(self, name: str, args: list[Value], st: State) -> Optional[Value]:
         owner, _, last = name.rpartition(".")
         if owner in lib.REQUESTS:               # `request.get_json()`, `await request.form()`
             found = self._attribute_outside(Unknown(owner), last)
@@ -571,7 +568,7 @@ class Calls:
             return picked if last == "choice" else self.new(ListCell((picked,), picked), st)
         return None
 
-    def _model(self: "Walker", name: str, args: list[Value], kwargs: Kwargs, st: State) -> Value:
+    def _model(self, name: str, args: list[Value], kwargs: Kwargs, st: State) -> Value:
         content = ObjCell(None, f"{name}()")
         if name in _BUFFERS or name == "string.Template":
             content = content.with_field("text", args[0]) if args else content
@@ -582,7 +579,7 @@ class Calls:
 
     # ── Destinos ──────────────────────────────────────────────────────────────────────────────────────
 
-    def _look_for_sinks(self: "Walker", name: str, args: list[Value], kwargs: Kwargs, node: ast.Call, st: State) -> None:
+    def _look_for_sinks(self, name: str, args: list[Value], kwargs: Kwargs, node: ast.Call, st: State) -> None:
         owner, _, last = name.rpartition(".")
         if name in lib.RUNNERS:
             self._command(args, kwargs, st)
@@ -607,7 +604,7 @@ class Calls:
         self._look_for_loads(name, args, kwargs, st)
         self._look_for_hashes(name, last, args, kwargs, node, st)
 
-    def sink(self: "Walker", rule: str, where: tuple[Any, ...], args: list[Value], kwargs: Kwargs, st: State,
+    def sink(self, rule: str, where: tuple[Any, ...], args: list[Value], kwargs: Kwargs, st: State,
              plausible: Optional[Callable[[str], bool]] = None) -> None:
         self.visit(rule)
         for spot in where:
@@ -634,7 +631,7 @@ class Calls:
                     return False
         return True
 
-    def _command(self: "Walker", args: list[Value], kwargs: Kwargs, st: State) -> None:
+    def _command(self, args: list[Value], kwargs: Kwargs, st: State) -> None:
         value = args[0] if args else kwargs.get("args", ())
         shell = self.truth(kwargs["shell"], st) if "shell" in kwargs else False
         for alt in value:
@@ -653,7 +650,7 @@ class Calls:
                 for each in items[1:]:
                     self.sink("FLOW-COMMAND", (0,), [each], {}, st)
 
-    def _cookie(self: "Walker", args: list[Value], kwargs: Kwargs, st: State) -> None:
+    def _cookie(self, args: list[Value], kwargs: Kwargs, st: State) -> None:
         if len(args) < 2 and not {"value", "key"} & kwargs.keys():
             return                              # `CookieJar.set_cookie(cookie)` guarda una que ya llegó
         for value in args[1:2] or [kwargs.get("value", ())]:
@@ -665,7 +662,7 @@ class Calls:
             name = self.text(self.pick(args[0], st), st).value if args else "cookie"
             self.record("CALL-COOKIE", str(name), None)
 
-    def _look_for_loads(self: "Walker", name: str, args: list[Value], kwargs: Kwargs, st: State) -> None:
+    def _look_for_loads(self, name: str, args: list[Value], kwargs: Kwargs, st: State) -> None:
         if name in ("yaml.load", "yaml.load_all"):
             loader = args[1] if len(args) > 1 else kwargs.get("Loader")
             if loader is None or any(isinstance(a, Unknown) and a.name in lib.UNSAFE_LOADERS for a in loader):
@@ -675,7 +672,7 @@ class Calls:
         elif name == "numpy.load" and self.truth(kwargs.get("allow_pickle", known(False)), st) is True:
             self.sink("FLOW-DESERIALIZE", (0, "file"), args, kwargs, st)
 
-    def _look_for_hashes(self: "Walker", name: str, last: str, args: list[Value], kwargs: Kwargs, node: ast.Call,
+    def _look_for_hashes(self, name: str, last: str, args: list[Value], kwargs: Kwargs, node: ast.Call,
                          st: State) -> None:
         used = kwargs.get("usedforsecurity")
         if used is not None and self.truth(used, st) is False:
@@ -693,7 +690,7 @@ class Calls:
                 rule = "CALL-WEAK-HASH-SECRET" if lib.PASSWORD.search(self._hashed(node)) else "CALL-WEAK-HASH"
                 self.record(rule, weak.lower(), None)
 
-    def _hashed(self: "Walker", node: ast.Call) -> str:
+    def _hashed(self, node: ast.Call) -> str:
         """Los nombres que dicen qué se está resumiendo: la función, los argumentos y lo que se agrega con `update`."""
         func = self.frame.func
         inside = ast.walk(func.node) if func is not None else ()
@@ -736,7 +733,7 @@ def _closed_type(annotation: Optional[ast.expr]) -> bool:
 # ── Funciones que necesitan un trato propio ──────────────────────────────────────────────────────────────
 
 
-def _getattr(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> Value:
+def _getattr(self, args: list[Value], _kwargs: Kwargs, st: State) -> Value:
     if len(args) < 2:
         return NOTHING
     out: list[Value] = [args[2]] if len(args) > 2 else []
@@ -749,7 +746,7 @@ def _getattr(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> V
     return join(*out) if out else NOTHING
 
 
-def _isinstance(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> Value:
+def _isinstance(self, args: list[Value], _kwargs: Kwargs, st: State) -> Value:
     if len(args) < 2:
         return NOTHING
     types, exact = self.elements(args[1], st) if any(isinstance(a, Ref) for a in args[1]) else ([args[1]], True)
@@ -769,7 +766,7 @@ def _isinstance(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -
     return join(*out) if exact else NOTHING
 
 
-def _len(self: "Walker", args: list[Value], kwargs: Kwargs, st: State) -> Value:
+def _len(self, args: list[Value], kwargs: Kwargs, st: State) -> Value:
     out = []
     for alt in args[0] if args else ():
         content = self.cell(alt, st) if isinstance(alt, Ref) else None
@@ -783,7 +780,7 @@ def _len(self: "Walker", args: list[Value], kwargs: Kwargs, st: State) -> Value:
 
 
 def _collect(kind: str) -> Callable[..., Value]:
-    def build(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> Value:
+    def build(self, args: list[Value], _kwargs: Kwargs, st: State) -> Value:
         if not args:
             return self.new(ListCell((), None, kind), st)
         items, exact = self.elements(args[0], st)
@@ -794,7 +791,7 @@ def _collect(kind: str) -> Callable[..., Value]:
     return build
 
 
-def _dict(self: "Walker", args: list[Value], kwargs: Kwargs, st: State) -> Value:
+def _dict(self, args: list[Value], kwargs: Kwargs, st: State) -> Value:
     if args and isinstance(args[0][0], Hostile):
         return args[0]
     value = self.new(DictCell(), st)
@@ -816,20 +813,20 @@ def _dict(self: "Walker", args: list[Value], kwargs: Kwargs, st: State) -> Value
     return value
 
 
-def _enumerate(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> Value:
+def _enumerate(self, args: list[Value], _kwargs: Kwargs, st: State) -> Value:
     items, exact = self.elements(args[0], st) if args else ([], True)
     pairs = tuple(self.new(ListCell((known(i) if exact else NOTHING, v), None, "tuple"), st) for i, v in enumerate(items))
     return self.new(ListCell(pairs, None) if exact else ListCell((), join(*pairs) if pairs else None), st)
 
 
-def _zip(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> Value:
+def _zip(self, args: list[Value], _kwargs: Kwargs, st: State) -> Value:
     columns = [self.elements(a, st) for a in args]
     exact = all(known_items for _, known_items in columns)
     rows = tuple(self.new(ListCell(row, None, "tuple"), st) for row in zip(*(items for items, _ in columns)))
     return self.new(ListCell(rows, None) if exact else ListCell((), join(*rows) if rows else None), st)
 
 
-def _map(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> Value:
+def _map(self, args: list[Value], _kwargs: Kwargs, st: State) -> Value:
     if len(args) < 2:
         return NOTHING
     items, exact = self.elements(args[1], st)
@@ -838,7 +835,7 @@ def _map(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> Value
     return self.new(ListCell(out, None) if exact else ListCell((), join(*out) if out else None), st)
 
 
-def _filter(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> Value:
+def _filter(self, args: list[Value], _kwargs: Kwargs, st: State) -> Value:
     if len(args) < 2:
         return NOTHING
     items, exact = self.elements(args[1], st)
@@ -853,7 +850,7 @@ def _filter(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> Va
 
 
 def _any_all(stops_on: bool) -> Callable[..., Value]:
-    def build(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> Value:
+    def build(self, args: list[Value], _kwargs: Kwargs, st: State) -> Value:
         items, exact = self.elements(args[0], st) if args else ([], True)
         truths = [self.truth(item, st) for item in items]
         if stops_on in truths:
@@ -864,7 +861,7 @@ def _any_all(stops_on: bool) -> Callable[..., Value]:
     return build
 
 
-def _next(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> Value:
+def _next(self, args: list[Value], _kwargs: Kwargs, st: State) -> Value:
     items, exact = self.elements(args[0], st) if args else ([], True)
     if exact and items:
         return items[0]
@@ -873,7 +870,7 @@ def _next(self: "Walker", args: list[Value], _kwargs: Kwargs, st: State) -> Valu
     return join(*items, args[1] if len(args) > 1 else None)
 
 
-def _super(self: "Walker", _args: list[Value], _kwargs: Kwargs, st: State) -> Value:
+def _super(self, _args: list[Value], _kwargs: Kwargs, st: State) -> Value:
     func = self.frame.func
     if func is None or func.owner is None or not func.node.args.args:
         return (Unknown("super()"),)
@@ -893,11 +890,11 @@ def _all_members(cls: Class) -> dict[str, Value]:
     return out | cls.env
 
 
-def _partial(_self: "Walker", args: list[Value], _kwargs: Kwargs, _st: State) -> Value:
+def _partial(_self, args: list[Value], _kwargs: Kwargs, _st: State) -> Value:
     return args[0] if args else NOTHING
 
 
-def _nothing(_self: "Walker", _args: list[Value], _kwargs: Kwargs, _st: State) -> Value:
+def _nothing(_self, _args: list[Value], _kwargs: Kwargs, _st: State) -> Value:
     return NONE
 
 

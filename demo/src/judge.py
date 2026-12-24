@@ -133,7 +133,7 @@ def visit(source: str, line: int, sent: str) -> str:
         out = {"unable": str(error)} if not isinstance(error, (KeyError, IndexError)) else {"error": f"{type(error).__name__}: {error}"}
     except StopIteration:
         out = {"unable": "Flask"}
-    except BaseException as error:  # noqa: BLE001 · un `exit()` del programa también es una respuesta
+    except (Exception, SystemExit) as error:  # noqa: BLE001 · un `exit()` del programa también es una respuesta
         out = {"error": f"{type(error).__name__}: {error}"}
     finally:
         opened, _opened = _opened or [], None

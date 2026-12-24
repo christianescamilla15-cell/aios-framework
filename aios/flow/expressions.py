@@ -9,15 +9,12 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any, Optional
 
 from . import library as lib
 from .values import (CONDITION, NOTHING, NUMBER, PLACE, Bound, Class, DictCell, Dirt, Func, Hostile, Known, ListCell, Module,
                      ObjCell, Opaque, Ref, State, Stop, Unknown, Value, dirt_of, first_dirt, hashable, join, known, slot,
                      strongest)
-
-if TYPE_CHECKING:
-    from .walker import Walker
 
 MAX_COMBINATIONS = 36
 
@@ -46,7 +43,7 @@ def too_big(op: ast.operator, a: Any, b: Any) -> bool:
 class Expressions:
     """Se mezcla con `Walker`, que pone el estado y las cuentas del recorrido."""
 
-    def ev(self: "Walker", node: ast.expr, st: State) -> Value:
+    def ev(self, node: ast.expr, st: State) -> Value:
         self.tick()
         if hasattr(node, "lineno"):
             self.line = node.lineno
@@ -58,35 +55,35 @@ class Expressions:
     def ev_Constant(self, node: ast.Constant, _st: State) -> Value:
         return known(node.value)
 
-    def ev_Name(self: "Walker", node: ast.Name, st: State) -> Value:
+    def ev_Name(self, node: ast.Name, st: State) -> Value:
         return self.lookup(node.id, st)
 
-    def ev_NamedExpr(self: "Walker", node: ast.NamedExpr, st: State) -> Value:
+    def ev_NamedExpr(self, node: ast.NamedExpr, st: State) -> Value:
         value = self.mark(self.ev(node.value, st), node.lineno)
         self.assign(node.target, value, st)
         return value
 
-    def ev_Await(self: "Walker", node: ast.Await, st: State) -> Value:
+    def ev_Await(self, node: ast.Await, st: State) -> Value:
         return self.ev(node.value, st)
 
-    def ev_Yield(self: "Walker", node: ast.Yield, st: State) -> Value:
+    def ev_Yield(self, node: ast.Yield, st: State) -> Value:
         self.frame.yields.append(self.ev(node.value, st) if node.value else known(None))
         return NOTHING
 
-    def ev_YieldFrom(self: "Walker", node: ast.YieldFrom, st: State) -> Value:
+    def ev_YieldFrom(self, node: ast.YieldFrom, st: State) -> Value:
         items, _ = self.elements(self.ev(node.value, st), st)
         self.frame.yields.extend(items)
         return NOTHING
 
-    def ev_Lambda(self: "Walker", node: ast.Lambda, st: State) -> Value:
+    def ev_Lambda(self, node: ast.Lambda, st: State) -> Value:
         scope = {**(self.frame.func.scope if self.frame.func else {}), **st.env}
         return (Func(node, self.frame.module, scope),)
 
-    def ev_IfExp(self: "Walker", node: ast.IfExp, st: State) -> Value:
+    def ev_IfExp(self, node: ast.IfExp, st: State) -> Value:
         yes, no = self.decide(node.test, st)
         return join(self.ev(node.body, yes) if yes else None, self.ev(node.orelse, no) if no else None)
 
-    def ev_BoolOp(self: "Walker", node: ast.BoolOp, st: State) -> Value:
+    def ev_BoolOp(self, node: ast.BoolOp, st: State) -> Value:
         stops_on = isinstance(node.op, ast.Or)
         out: list[Value] = []
         for part in node.values:
@@ -99,7 +96,7 @@ class Expressions:
                 break
         return join(*out)
 
-    def ev_UnaryOp(self: "Walker", node: ast.UnaryOp, st: State) -> Value:
+    def ev_UnaryOp(self, node: ast.UnaryOp, st: State) -> Value:
         value = self.ev(node.operand, st)
         if isinstance(node.op, ast.Not):
             truth = self.truth(value, st)
@@ -109,10 +106,10 @@ class Expressions:
         fn = {ast.USub: operator.neg, ast.UAdd: operator.pos, ast.Invert: operator.invert}[type(node.op)]
         return self.compute(fn, [value], {}, st)
 
-    def ev_BinOp(self: "Walker", node: ast.BinOp, st: State) -> Value:
+    def ev_BinOp(self, node: ast.BinOp, st: State) -> Value:
         return self.binary(node.op, self.ev(node.left, st), self.ev(node.right, st), st)
 
-    def binary(self: "Walker", op: ast.operator, left: Value, right: Value, st: State) -> Value:
+    def binary(self, op: ast.operator, left: Value, right: Value, st: State) -> Value:
         out, broke = [], False
         for a, b in itertools.islice(itertools.product(left, right), MAX_COMBINATIONS):
             try:
@@ -125,7 +122,7 @@ class Expressions:
             self.maybe(st)
         return join(*out)
 
-    def _binary(self: "Walker", op: ast.operator, a: Any, b: Any, st: State) -> Value:
+    def _binary(self, op: ast.operator, a: Any, b: Any, st: State) -> Value:
         dirt = first_dirt([(a,), (b,)])
         if isinstance(op, ast.Mod) and isinstance(a, Known) and isinstance(a.value, (str, bytes)):
             return self.percent(a, b, st)
@@ -158,7 +155,7 @@ class Expressions:
             return (Unknown(CONDITION, dirt),)  # `(tabla.a == x) | (tabla.b == y)`
         return NUMBER if NUMBER[0] in (a, b) and dirt is None else (Unknown("", dirt),)
 
-    def percent(self: "Walker", template: Known, args: Any, st: State) -> Value:
+    def percent(self, template: Known, args: Any, st: State) -> Value:
         """`"… %s" % valores`"""
         dirt = first_dirt([(template,), (args,)])
         given: Any
@@ -182,7 +179,7 @@ class Expressions:
                 return (Unknown("", dirt),)
             raise Stop from error
 
-    def ev_JoinedStr(self: "Walker", node: ast.JoinedStr, st: State) -> Value:
+    def ev_JoinedStr(self, node: ast.JoinedStr, st: State) -> Value:
         out: Value = known("")
         for piece in node.values:
             if isinstance(piece, ast.FormattedValue):
@@ -193,7 +190,7 @@ class Expressions:
             out = self.binary(ast.Add(), out, part, st)
         return out
 
-    def formatted(self: "Walker", alt: Any, piece: ast.FormattedValue, st: State) -> Value:
+    def formatted(self, alt: Any, piece: ast.FormattedValue, st: State) -> Value:
         if piece.conversion == ord("r") or piece.conversion == ord("a"):
             return self.compute(repr, [(alt,)], {}, st)
         if piece.format_spec is None or piece.conversion == ord("s"):
@@ -206,7 +203,7 @@ class Expressions:
 
     # ── Texto y objetos de Python ─────────────────────────────────────────────────────────────────────
 
-    def text(self: "Walker", alt: Any, st: State, as_bytes: bool = False) -> Known:
+    def text(self, alt: Any, st: State, as_bytes: bool = False) -> Known:
         """El texto que saldría al meter este valor en una cadena."""
         dirt = dirt_of(alt)
         if isinstance(alt, Known):
@@ -226,7 +223,7 @@ class Expressions:
         out = self.written(alt) if dirt is not None else Known("7" if alt == NUMBER[0] else PLACE)
         return replace(out, value=out.value.encode()) if as_bytes else out
 
-    def bare(self: "Walker", alt: Any, st: State) -> Any:
+    def bare(self, alt: Any, st: State) -> Any:
         if isinstance(alt, Known):
             return alt.value
         return self.text(alt, st).value
@@ -236,7 +233,7 @@ class Expressions:
         found = first_dirt([value])
         return next((a for a in value if found is not None and dirt_of(a) == found), value[0])
 
-    def plain(self: "Walker", alt: Any, st: State, dirts: list[Dirt], depth: int = 0) -> Any:
+    def plain(self, alt: Any, st: State, dirts: list[Dirt], depth: int = 0) -> Any:
         """Un objeto normal de Python con el mismo contenido, para dárselo a una función de verdad."""
         if isinstance(alt, Hostile) or isinstance(alt, Unknown) and alt.dirt is not None:
             alt = self.written(alt)
@@ -254,7 +251,7 @@ class Expressions:
                 return {k: self.plain(self.pick(v, st), st, dirts, depth + 1) for k, v in content.items}
         raise Opaque
 
-    def lift(self: "Walker", value: Any, dirt: Optional[Dirt], st: State, depth: int = 0) -> Value:
+    def lift(self, value: Any, dirt: Optional[Dirt], st: State, depth: int = 0) -> Value:
         """Lo contrario: el resultado de una función de verdad, como valor del recorrido."""
         if isinstance(value, (list, tuple, set, frozenset)) and type(value) in (list, tuple, set, frozenset):
             if len(value) > lib.MAX_TEXT or depth > 5:
@@ -267,7 +264,7 @@ class Expressions:
             return (Unknown("", dirt),)
         return known(value, dirt)
 
-    def compute(self: "Walker", fn: Callable[..., Any], args: list[Value], kwargs: dict[str, Value], st: State,
+    def compute(self, fn: Callable[..., Any], args: list[Value], kwargs: dict[str, Value], st: State,
                 keep_free: bool = False) -> Value:
         """Llama a una función pura de verdad con cada combinación de valores posibles."""
         names = list(kwargs)
@@ -297,7 +294,7 @@ class Expressions:
 
     # ── Comparar ──────────────────────────────────────────────────────────────────────────────────────
 
-    def ev_Compare(self: "Walker", node: ast.Compare, st: State) -> Value:
+    def ev_Compare(self, node: ast.Compare, st: State) -> Value:
         left = self.ev(node.left, st)
         out: Value = NOTHING
         for op, comparator in zip(node.ops, node.comparators):
@@ -308,11 +305,11 @@ class Expressions:
             left = right
         return out
 
-    def compare(self: "Walker", op: ast.cmpop, left: Value, right: Value, st: State) -> Value:
+    def compare(self, op: ast.cmpop, left: Value, right: Value, st: State) -> Value:
         return join(*(self._compare(op, a, b, st) for a, b in
                       itertools.islice(itertools.product(left, right), MAX_COMBINATIONS)))
 
-    def _compare(self: "Walker", op: ast.cmpop, a: Any, b: Any, st: State) -> Value:
+    def _compare(self, op: ast.cmpop, a: Any, b: Any, st: State) -> Value:
         if isinstance(a, Hostile) and (isinstance(b, Ref) or isinstance(b, Known) and isinstance(b.value, str)):
             a = self.written(a)                 # comparado con un texto, se porta como texto
         if isinstance(b, Hostile) and isinstance(a, Known) and isinstance(a.value, str) and not a.value.isidentifier():
@@ -339,7 +336,7 @@ class Expressions:
             return known(negated)
         return (Unknown(CONDITION, dirt),)
 
-    def _stands_for(self: "Walker", op: ast.cmpop, a: Any, b: Any) -> Optional[bool]:
+    def _stands_for(self, op: ast.cmpop, a: Any, b: Any) -> Optional[bool]:
         """Comparado con algo que sólo se sabe al correr: una clave, una lista de la configuración. Quien usa bien el
         programa trae ese valor, que aquí se representa con `PLACE`; quien ataca no lo adivina."""
         if self.free or not isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)):
@@ -353,7 +350,7 @@ class Expressions:
                 return place in text if other is a and isinstance(op, (ast.In, ast.NotIn)) else text == place
         return None
 
-    def _contains(self: "Walker", container: Ref, needle: Any, st: State) -> Optional[bool]:
+    def _contains(self, container: Ref, needle: Any, st: State) -> Optional[bool]:
         content = self.cell(container, st)
         if isinstance(content, DictCell):
             if isinstance(needle, Known) and any(k == needle.value for k, _ in content.items):
@@ -366,7 +363,7 @@ class Expressions:
             return True if all(len(item) == 1 for item in content.items) else None
         return False if content.rest is None and all(isinstance(x, Known) for x in alts) else None
 
-    def learn(self: "Walker", a: Any, b: Any) -> None:
+    def learn(self, a: Any, b: Any) -> None:
         """Con qué compara el código lo que llega. Un ataque pegado a uno de estos textos puede pasar la revisión."""
         for dirty, fixed in ((a, b), (b, a)):
             if dirt_of(dirty) is not None and isinstance(fixed, Known) and fixed.dirt is None:
@@ -378,7 +375,7 @@ class Expressions:
                     # `int(dato) > 5` o `len(dato) == 5`
                     self.ask(dirt_of(dirty), str(word), str(word + 1), str(word - 1), "1" * word if word <= 60 else None)
 
-    def _expect(self: "Walker", options: Ref, needle: Any, st: State) -> None:
+    def _expect(self, options: Ref, needle: Any, st: State) -> None:
         """`dato in ("asc", "desc")` y `TABLA[dato]`: lo que el código espera en esa entrada."""
         content = self.cell(options, st)
         if dirt_of(needle) is None or not isinstance(content, (ListCell, DictCell)):
@@ -390,7 +387,7 @@ class Expressions:
 
     # ── Colecciones ───────────────────────────────────────────────────────────────────────────────────
 
-    def ev_List(self: "Walker", node: ast.List | ast.Tuple | ast.Set, st: State) -> Value:
+    def ev_List(self, node: ast.List | ast.Tuple | ast.Set, st: State) -> Value:
         kind = type(node).__name__.lower()
         items: list[Value] = []
         rest: Optional[Value] = None
@@ -405,7 +402,7 @@ class Expressions:
 
     ev_Tuple = ev_Set = ev_List
 
-    def ev_Dict(self: "Walker", node: ast.Dict, st: State) -> Value:
+    def ev_Dict(self, node: ast.Dict, st: State) -> Value:
         content = DictCell()
         for key_node, value_node in zip(node.keys, node.values):
             value = self.ev(value_node, st)
@@ -428,7 +425,7 @@ class Expressions:
                 content = replace(content, rest=join(content.rest, value))
         return self.new(content, st)
 
-    def _comprehension(self: "Walker", node: Any, make: Callable[[State], Value], st: State,
+    def _comprehension(self, node: Any, make: Callable[[State], Value], st: State,
                        over: Optional[Value] = None) -> tuple[list[Value], bool]:
         out: list[Value] = []
         exact = True
@@ -460,7 +457,7 @@ class Expressions:
         st.env = before
         return out, exact
 
-    def ev_ListComp(self: "Walker", node: ast.ListComp | ast.SetComp | ast.GeneratorExp, st: State) -> Value:
+    def ev_ListComp(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp, st: State) -> Value:
         kind = "set" if isinstance(node, ast.SetComp) else "list"
         out = []
         for alt in self.ev(node.generators[0].iter, st):        # lo que puede ser varias cosas se recorre una por una
@@ -471,7 +468,7 @@ class Expressions:
 
     ev_SetComp = ev_GeneratorExp = ev_ListComp
 
-    def ev_DictComp(self: "Walker", node: ast.DictComp, st: State) -> Value:
+    def ev_DictComp(self, node: ast.DictComp, st: State) -> Value:
         keys: list[Value] = []
 
         def make(here: State) -> Value:
@@ -487,14 +484,14 @@ class Expressions:
                 content = replace(content, rest=join(content.rest, value))
         return self.new(content, st)
 
-    def elements(self: "Walker", value: Value, st: State) -> tuple[list[Value], bool]:
+    def elements(self, value: Value, st: State) -> tuple[list[Value], bool]:
         """Lo que se obtiene al recorrer un valor, y si se sabe exactamente cuántos y en qué orden."""
         if len(value) == 1:
             return self._elements(value[0], st)
         items = [item for alt in value for item in self._elements(alt, st)[0]]
         return ([join(*items)] if items else []), False
 
-    def _elements(self: "Walker", alt: Any, st: State) -> tuple[list[Value], bool]:
+    def _elements(self, alt: Any, st: State) -> tuple[list[Value], bool]:
         if isinstance(alt, Known):
             if isinstance(alt.value, (str, bytes, tuple, frozenset)):
                 return [known(x, _part(alt.dirt)) for x in alt.value], not (self.free and alt.dirt is not None)
@@ -515,7 +512,7 @@ class Expressions:
             return [(alt,)], False
         return [NOTHING], False
 
-    def ev_Subscript(self: "Walker", node: ast.Subscript, st: State) -> Value:
+    def ev_Subscript(self, node: ast.Subscript, st: State) -> Value:
         owner = self.ev(node.value, st)
         if isinstance(node.slice, ast.Slice):
             bounds = [self.ev(b, st) if b is not None else known(None)
@@ -532,7 +529,7 @@ class Expressions:
             raise Stop
         return join(*out)
 
-    def inside(self: "Walker", owner: Hostile, key: str) -> Value:
+    def inside(self, owner: Hostile, key: str) -> Value:
         """Uno de los datos de un formulario o de un JSON. Cada uno es una entrada distinta."""
         dirt = self.aimed(owner.dirt.at(key))
         self.opened.add(owner.dirt.input)
@@ -541,7 +538,7 @@ class Expressions:
         self.says(dirt)
         return (replace(owner, dirt=dirt),)
 
-    def _slice(self: "Walker", alt: Any, bounds: list[Value], st: State) -> Value:
+    def _slice(self, alt: Any, bounds: list[Value], st: State) -> Value:
         fixed = [b[0].value if len(b) == 1 and isinstance(b[0], Known) and isinstance(b[0].value, (int, type(None)))
                  else Opaque for b in bounds]
         if Opaque not in fixed:
@@ -554,7 +551,7 @@ class Expressions:
                 return self.new(ListCell(content.items[cut], None, content.kind), st)
         return (alt,) if isinstance(alt, (Known, Ref)) else (Unknown("", dirt_of(alt)),)
 
-    def _item(self: "Walker", alt: Any, key: Any, st: State) -> Value:
+    def _item(self, alt: Any, key: Any, st: State) -> Value:
         if isinstance(alt, Known):
             if not isinstance(key, Known):
                 return known(alt.value, _part(alt.dirt)) if isinstance(alt.value, (str, bytes)) else (Unknown("", alt.dirt),)
@@ -574,7 +571,7 @@ class Expressions:
         self.maybe(st)
         return (Unknown("" if alt.__class__ is not Unknown or not alt.name else f"{alt.name}[]", dirt_of(alt)),)
 
-    def _item_of(self: "Walker", ref: Ref, key: Any, st: State) -> Value:
+    def _item_of(self, ref: Ref, key: Any, st: State) -> Value:
         content = self.cell(ref, st)
         if isinstance(content, ListCell):
             if isinstance(key, Known) and isinstance(key.value, int):
@@ -603,11 +600,11 @@ class Expressions:
 
     # ── Atributos ─────────────────────────────────────────────────────────────────────────────────────
 
-    def ev_Attribute(self: "Walker", node: ast.Attribute, st: State) -> Value:
+    def ev_Attribute(self, node: ast.Attribute, st: State) -> Value:
         owner = self.ev(node.value, st)
         return join(*(self.attribute(alt, node.attr, st) for alt in owner))
 
-    def attribute(self: "Walker", alt: Any, attr: str, st: State) -> Value:
+    def attribute(self, alt: Any, attr: str, st: State) -> Value:
         if isinstance(alt, Module):
             if attr in alt.env:
                 return alt.env[attr]
@@ -630,7 +627,7 @@ class Expressions:
             return self._attribute_outside(alt, attr)
         return NOTHING
 
-    def _attribute_of(self: "Walker", ref: Ref, attr: str, st: State) -> Value:
+    def _attribute_of(self, ref: Ref, attr: str, st: State) -> Value:
         content = self.cell(ref, st)
         if not isinstance(content, ObjCell):
             return (Bound(ref, attr),)
@@ -649,7 +646,7 @@ class Expressions:
                 out.append(replace(each, bound=content.cls if _is(each, "classmethod") else ref))
         return tuple(out)
 
-    def _attribute_known(self: "Walker", alt: Known, attr: str, st: State) -> Value:
+    def _attribute_known(self, alt: Known, attr: str, st: State) -> Value:
         value = alt.value
         if isinstance(value, PurePosixPath) and attr in lib.PATH_ATTRS or attr in lib.URL_ATTRS and hasattr(value, "netloc"):
             try:
@@ -663,7 +660,7 @@ class Expressions:
             raise Stop
         return (Bound(alt, attr),)
 
-    def _attribute_outside(self: "Walker", alt: Unknown, attr: str) -> Value:
+    def _attribute_outside(self, alt: Unknown, attr: str) -> Value:
         name = f"{alt.name or '?'}.{attr}"
         if alt.name in lib.REQUESTS:
             label = f"request.{attr}()" if attr.startswith(("get_", "build_")) else f"request.{attr}"
@@ -686,7 +683,7 @@ class Expressions:
             return self.local_list(name)
         return (Unknown(name, alt.dirt),)
 
-    def local_list(self: "Walker", name: str) -> Value:
+    def local_list(self, name: str) -> Value:
         """`sys.argv`: lo que escribe quien corre el programa."""
         dirt = self.outside("local", name)
         first = (known("programa"),) if name == "sys.argv" else ()

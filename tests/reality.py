@@ -1,8 +1,8 @@
 """Compara a Dowser con la realidad.
 
-Arma programas al azar (de dónde llega el dato, qué se le hace, qué se revisa y a dónde va), le pregunta a Dowser si se
-pueden atacar y después los **ejecuta de verdad** con esos ataques y con cientos más: contra un SQLite, un `sh`, el
-sistema de archivos y el intérprete de Python. Ninguno de esos cuatro jueces comparte código con Dowser.
+Arma programas al azar (de una a tres entradas, qué se les hace, qué se revisa y a dónde van), le pregunta a Dowser si se
+pueden atacar y después los **ejecuta de verdad** con la receta que él da y con cientos más: contra un SQLite, un `sh`,
+el sistema de archivos y el intérprete de Python. Ninguno de esos cuatro jueces comparte código con Dowser.
 
     python tests/reality.py 2000            # programas
     python tests/reality.py 1 --semilla 77  # repetir uno y verlo completo
@@ -13,6 +13,8 @@ from __future__ import annotations
 import builtins
 import contextlib
 import io
+import itertools
+import json
 import os
 import random
 import re
@@ -22,7 +24,7 @@ import sys
 import tempfile
 import types
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -30,8 +32,10 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from aios.flow import scan_text
+from aios.flow.scan import ANY
 
 HEADER = '''import base64, html, json, os, re, shlex, sqlite3, urllib.parse
+from datetime import date, datetime
 from flask import Flask, request
 app = Flask(__name__)
 PERMITIDOS = ("abcd", "1234", "nombre")
@@ -52,6 +56,10 @@ def letras(t):
 
 def pasa(t):
     return t
+
+def exige(t):
+    if t != "si":
+        raise ValueError(t)
 
 class Caja:
     def __init__(self, dato):
@@ -149,11 +157,6 @@ try:
 except Exception:
     v = "nada"
 ---
-try:
-    v = json.loads(v)["k"]
-except Exception:
-    v = v + ""
----
 while v.startswith("/"):
     v = v[1:]
 ---
@@ -208,6 +211,11 @@ match v[:1]:
     case _:
         pass
 """.strip().split("---")
+
+JSON_BLOCK = '''try:
+    v = json.loads(v)["k"]
+except Exception:
+    v = v + ""'''
 
 CHECKS = """
 "'" in v
@@ -285,11 +293,59 @@ eval(repr(v))
 }
 
 
-def build(rng: random.Random) -> tuple[str, str]:
-    """Un programa completo y la regla que le toca a su destino."""
+# Lo que el programa pide de otra entrada, y un texto con el que sí deja pasar.
+NO = '\n    return {"no": 1}'
+GUARDS: list[tuple[str, str]] = [
+    ("buscar", f'if N != "buscar":{NO}'),
+    ("buscar", f'if not N == "buscar":{NO}'),
+    ("alta", f'if N not in ("alta", "baja"):{NO}'),
+    ("alta", f'if N.lower() not in ["alta", "baja"]:{NO}'),
+    ("7", "N = int(N)"),
+    ("7", f"N = int(N)\nif N > 100:{NO}"),
+    ("7", f"try:\n    N = int(N)\nexcept ValueError:{NO}"),
+    ("7", f"if not N.isdigit():{NO}"),
+    ("3.5", "N = float(N)"),
+    ("n", 'N = {"n": "nombre", "i": "id"}[N]'),
+    ("n", f'N = {{"n": "nombre", "i": "id"}}.get(N)\nif N is None:{NO}'),
+    ("abcd", "N = TABLA[N]"),
+    ("2026-01-01", 'N = datetime.strptime(N, "%Y-%m-%d")'),
+    ("2026-01-01", "N = date.fromisoformat(N)"),
+    ("2026-01", f'if not re.fullmatch(r"\\d{{4}}-\\d{{2}}", N):{NO}'),
+    ("AB12", 'if not re.match(r"^[A-Z]{2}\\d+$", N):\n    raise ValueError(N)'),
+    ("abc", f"if len(N) != 3:{NO}"),
+    ("abcdefghi", f"if len(N) < 8:{NO}"),
+    ("", f"if N:{NO}"),
+    ("tok_a", f'if not N.startswith("tok_"):{NO}'),
+    ("a@b.mx", f'if "@" not in N:{NO}'),
+    ("true", "N = json.loads(N)"),
+    ('{"a": 1}', 'N = json.loads(N)["a"]'),
+    ("si", "exige(N)"),
+    ("si", 'assert N == "si"'),
+    ("libre", 'if N != "libre":\n    v = limpia(v)'),
+    ("libre", 'if N != "libre":\n    v = letras(v)'),
+    ("libre", 'if N == "seguro":\n    v = letras(v)'),
+    ("libre", 'v = v if N == "libre" else "nada"'),
+    ("1", "v = v + N"),
+    ("1", "v = N + v"),
+    ("1", 'v = f"{N} {v}"'),
+]
+READS = ('N = request.args.get("N", "")', 'N = request.args["N"]', 'N = request.args.get("N") or "1"')
+
+
+@dataclass
+class Program:
+    source: str
+    rule: str                                   # la que le toca a su destino
+    keys: dict[str, str]                        # las otras entradas, y un texto con el que el programa deja pasar
+
+
+def build(rng: random.Random) -> Program:
+    """Un programa completo."""
     rule = rng.choice(list(SINKS))
     lines = [rng.choice(['v = request.args.get("x", "")', 'v = request.args["x"]', 'v = request.args.get("x") or "nada"',
                          'datos = request.args\nv = datos.get("x", "")'])]
+    if rng.random() < 0.08:                     # un JSON se lee antes de tocar el texto
+        lines.append(JSON_BLOCK)
     for _ in range(rng.choice((0, 1, 1, 2, 2, 3, 4))):
         kind = rng.random()
         if kind < 0.45:
@@ -302,10 +358,15 @@ def build(rng: random.Random) -> tuple[str, str]:
         if rng.random() < 0.12:                 # a veces, sólo por un camino
             step = "if len(v) % 2:\n" + "\n".join("    " + s for s in step.splitlines()) + "\n"
         lines.append(step)
+    keys: dict[str, str] = {}
+    for name in ("y", "z")[:rng.choice((0, 0, 1, 1, 2))]:
+        keys[name], guard = rng.choice(GUARDS)
+        at = rng.randint(1, len(lines))
+        lines[at:at] = [re.sub(r"\bN\b", name, rng.choice(READS) + "\n" + guard)]
     lines.append(rng.choice(SINKS[rule]) + "  # destino")
     body = "\n".join("    " + s for part in lines for s in part.splitlines())
     con = '    con = sqlite3.connect("base.db")\n' if rule == "FLOW-SQL" else ""
-    return f'{HEADER}\n@app.get("/x")\ndef vista():\n{con}{body}\n    return {{"ok": 1}}\n', rule
+    return Program(f'{HEADER}\n@app.get("/x")\ndef vista():\n{con}{body}\n    return {{"ok": 1}}\n', rule, keys)
 
 
 # ── Los jueces ────────────────────────────────────────────────────────────────────────────────────────────
@@ -330,7 +391,7 @@ def _fake_flask(args: Args) -> types.ModuleType:
 
 
 class Judge:
-    """Corre un programa de verdad con un texto y dice si ese texto se salió con la suya."""
+    """Corre un programa de verdad con un texto en cada entrada y dice si alguno se salió con la suya."""
 
     def __init__(self, source: str, rule: str, folder: Path):
         self.rule, self.folder = rule, folder
@@ -355,10 +416,16 @@ class Judge:
 
     def _open(self, path: str, *_rest: Any) -> Any:
         """Lo que cuenta es a qué carpeta llega el sistema operativo, no cómo se ve la ruta."""
+        base = os.path.realpath("datos" if "datos" in self.sink else ".")
+        if self.rule == "calibrar":             # con textos normales, las carpetas que usa el programa sí existen
+            if os.path.normpath(os.path.join(base, path)).startswith(base) and ".." not in path:
+                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            return io.StringIO("")
         if os.path.isdir(path) or path.endswith("/"):
             raise IsADirectoryError(path)
         folder = os.path.realpath(os.path.dirname(path) or ".", strict=True)
-        base = os.path.realpath("datos" if "datos" in self.sink else ".")
+        if not os.path.isdir(folder):
+            raise NotADirectoryError(folder)
         self.seen.append(folder != base and not folder.startswith(base + "/"))
         return io.StringIO("")
 
@@ -370,10 +437,10 @@ class Judge:
                 self.seen.append(True)
         return run
 
-    def attack(self, text: str) -> bool:
-        """¿Con este texto el programa hizo algo que no debía?"""
+    def attack(self, texts: dict[str, str]) -> bool:
+        """¿Con estos textos el programa hizo algo que no debía?"""
         self.args.clear()
-        self.args["x"] = text
+        self.args.update(texts)
         self.seen.clear()
         here = os.getcwd()
         os.chdir(self.folder)
@@ -443,67 +510,127 @@ WHOLE = {
 def tries(rule: str, rng: random.Random, amount: int) -> list[str]:
     import base64
     out = list(WHOLE[rule]) + [w + t for t in WHOLE[rule] for w in ("abcd", "abc", "a", "1")]
-    out += [base64.b64encode(t.encode()).decode() for t in WHOLE[rule]]
+    out += [base64.b64encode(t.encode()).decode() for t in WHOLE[rule]] + [json.dumps({"k": t}) for t in WHOLE[rule]]
     out += ["".join(rng.choice(PIECES[rule]) for _ in range(rng.randint(1, 7))) for _ in range(amount)]
     return out
+
+
+USUAL = ("abcd", "1234", "nombre", "a", "1", "abc", "abcd1234", "", "12", "YWJjZA==", "x y")
 
 
 @dataclass
 class Tally:
     counts: Counter = field(default_factory=Counter)
-    missed: list[tuple[int, str, str]] = field(default_factory=list)        # semilla, regla, texto que sí funcionó
-    false: list[tuple[int, str, str]] = field(default_factory=list)         # semilla, regla, ataque que no funcionó
+    missed: list[tuple[int, str, str]] = field(default_factory=list)        # semilla, regla, textos que sí funcionaron
+    false: list[tuple[int, str, str]] = field(default_factory=list)         # semilla, regla, receta que no funcionó
+    gaps: list[tuple[int, str, str]] = field(default_factory=list)          # lo mismo que `missed`, pero Dowser avisó
+
+
+def recipe(found: Any, names: list[str]) -> dict[str, str]:
+    """Lo que Dowser dice que hay que mandar, tal cual. `request.args["x"]["k"]` es la llave `k` del JSON que va en `x`."""
+    sent: dict[str, str] = dict.fromkeys(names, ANY)        # las que no menciona llevan cualquier cosa
+    trees: dict[str, Any] = {}
+    for origin, text in (*found.others, (found.origin, found.attack)):
+        name, *path = re.findall(r'\["(\w+)"\]|(\[\])', origin)
+        if path:
+            trees[name[0]] = _put(trees.get(name[0]), [key for key, _ in path], text)
+        else:
+            sent[name[0]] = text
+    whole = {re.findall(r'\["(\w+)"\]', found.origin)[0]} if found.origin.count("[") == 1 else set()
+    return {**sent, **{name: json.dumps(tree) for name, tree in trees.items() if name not in whole}}
+
+
+def _put(tree: Any, path: list[str], text: str) -> Any:
+    """`["k"][]` es una lista dentro de `k`."""
+    if not path:
+        return text
+    if not path[0]:
+        return [_put(None, path[1:], text)]
+    tree = tree if isinstance(tree, dict) else {}
+    return {**tree, path[0]: _put(tree.get(path[0]), path[1:], text)}
+
+
+def settings(program: Program) -> list[dict[str, str]]:
+    """Con qué se llenan las otras entradas al atacar una: con lo que el programa pide y con lo que no."""
+    names, texts = list(program.keys), itertools.product(*((key, "otro") for key in program.keys.values()))
+    return [dict(zip(names, each, strict=True)) for each in texts]
+
+
+def brute_force(judge: Judge, program: Program, rng: random.Random, amount: int) -> Optional[dict[str, str]]:
+    """Busca a ciegas unos textos con los que el ataque funcione."""
+    texts = tries(program.rule, rng, amount)
+    for rest in settings(program):
+        for name in ("x", *program.keys):
+            for text in texts:
+                sent = {"x": "abcd", **rest, name: text}
+                if judge.attack(sent):
+                    return sent
+    return None
 
 
 def compare(seed: int, tally: Tally, folder: Path, amount: int = 250) -> None:
     rng = random.Random(seed)
-    source, rule = build(rng)
+    program = build(rng)
+    source, rule = program.source, program.rule
     line = next(i for i, text in enumerate(source.splitlines(), 1) if "# destino" in text)
     report = scan_text(source)
     found = next((f for f in report.findings if f.rule == rule and f.line == line), None)
     judge = Judge(source, rule, folder)
-    if rule == "FLOW-SQL":                      # primero se aprende cómo se ve la consulta con textos inofensivos
+    if rule in ("FLOW-SQL", "FLOW-PATH"):       # primero se aprende qué hace el programa con textos inofensivos
         judge.rule = "calibrar"
-        for text in ("abcd", "1234", "nombre", "a", "1", "abc", "abcd1234", "", "12", "YWJjZA==", "x y"):
-            judge.attack(text)
+        for text in USUAL:
+            for rest in [*settings(program), *(dict.fromkeys(program.keys, each) for each in ("1234", "", ANY))]:
+                judge.attack({"x": text, **rest})
         judge.rule = rule
-        if not judge.shapes:
+        if rule == "FLOW-SQL" and not judge.shapes:
             tally.counts["el programa no sirve ni con textos normales"] += 1
             return
+    if report.broken:                           # un error de Dowser cuenta como un desacuerdo
+        tally.missed.append((seed, rule, report.broken[0][1]))
+        return
     if report.unfinished:
         tally.counts["sin terminar"] += 1
         return
+    amount = 40 if rule == "FLOW-COMMAND" else amount
     if found is not None:
-        worked = judge.attack(found.attack)
+        sent = recipe(found, ["x", *program.keys])
+        if judge.shapes or rule == "FLOW-PATH":     # la misma receta, con textos normales en lugar del ataque
+            judge.rule = "calibrar"
+            for text in ("abcd", "1234"):
+                others = tuple((name, text if each == found.attack else each) for name, each in found.others)
+                judge.attack(recipe(replace(found, attack=text, others=others), ["x", *program.keys]))
+            judge.rule = rule
+        worked = judge.attack(sent)
         name = "avisa y el ataque funciona" if worked else "avisa y el ataque no funciona"
         tally.counts[name if found.works else f"{name} (así lo dice)"] += 1
         if worked != found.works:
-            works = next((t for t in tries(rule, rng, amount) if judge.attack(t)), None)
-            tally.false.append((seed, rule, f"{found.works} {found.attack!r} → {found.result!r}; otro que sí: {works!r}"))
+            other = brute_force(judge, program, rng, amount)
+            tally.false.append((seed, rule, f"{found.works} {sent} → {found.result!r}; otro que sí: {other}"))
         return
-    works = next((t for t in tries(rule, rng, 60 if rule == "FLOW-COMMAND" else amount) if judge.attack(t)), None)
+    works = brute_force(judge, program, rng, amount)
+    if works is not None and (rule, "codigo.py", line) in report.unreached:
+        tally.counts["no supo llegar (así lo dice) y sí se podía"] += 1
+        tally.gaps.append((seed, rule, str(works)))
+        return
     tally.counts["no avisa y nada funciona" if works is None else "no avisa y sí se podía"] += 1
     if works is not None:
-        tally.missed.append((seed, rule, repr(works)))
+        tally.missed.append((seed, rule, str(works)))
 
 
 def main(argv: list[str]) -> int:
     amount = int(argv[0]) if argv else 300
     first = int(argv[argv.index("--semilla") + 1]) if "--semilla" in argv else 1
     tally = Tally()
-    with tempfile.TemporaryDirectory(prefix="dw") as name:
-        folder = Path(name)
-        for usual in ("abcd", "xabcd", "abcdx", "ABCD", "Abcd"):        # carpetas de usuarios de verdad
-            (folder / "datos" / usual).mkdir(parents=True)
-        for file in ("datos/1234", "datos/abcd/nota", "nombre"):
-            (folder / file).write_text("nada\n")
-        for seed in range(first, first + amount):
-            compare(seed, tally, folder)
+    for seed in range(first, first + amount):
+        with tempfile.TemporaryDirectory(prefix="dw") as name:
+            (Path(name) / "datos").mkdir()
+            compare(seed, tally, Path(name))
     if amount == 1:
-        print(re.sub(r"(?s)^.*?(@app)", r"\1", build(random.Random(first))[0]))
+        print(re.sub(r"(?s)^.*?(@app)", r"\1", build(random.Random(first)).source))
     for name, count in tally.counts.most_common():
         print(f"{count:6}  {name}")
-    for title, cases in (("Ataques que no funcionaron", tally.false), ("Se le escaparon", tally.missed)):
+    for title, cases in (("Ataques que no funcionaron", tally.false), ("Se le escaparon", tally.missed),
+                         ("Dijo que no supo llegar", tally.gaps)):
         print(f"{title}: {len(cases)}", *(f"  semilla {s} {r}: {t}" for s, r, t in cases[:25]), sep="\n")
     return bool(tally.false or tally.missed)
 

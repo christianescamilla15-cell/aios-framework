@@ -15,7 +15,10 @@ por marco y genera reporte markdown.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
+from html import escape
+from pathlib import Path
 from typing import Iterable
 
 from .security_gate import Finding
@@ -89,6 +92,42 @@ _CWE_COMPLIANCE: dict[str, list[ComplianceTag]] = {
         ComplianceTag("SOX", "ITGC-AC1", "Logical access · credential management"),
         ComplianceTag("LFPDPPP", "Art. 19", "Medidas de seguridad · credenciales"),
     ],
+    "CWE-90": [
+        ComplianceTag("PCI-DSS", "6.2.4", "Secure code · LDAP injection prevention"),
+        ComplianceTag("OWASP", "A03:2021", "Injection (LDAP)"),
+    ],
+    "CWE-94": [
+        ComplianceTag("PCI-DSS", "6.2.4", "Secure code · code injection prevention"),
+        ComplianceTag("OWASP", "A03:2021", "Injection (code)"),
+    ],
+    "CWE-328": [
+        ComplianceTag("PCI-DSS", "6.2.4", "Secure code · attacks on cryptography usage"),
+        ComplianceTag("OWASP", "A02:2021", "Cryptographic Failures"),
+    ],
+    "CWE-330": [
+        ComplianceTag("PCI-DSS", "6.2.4", "Secure code · attacks on cryptography usage"),
+        ComplianceTag("OWASP", "A02:2021", "Cryptographic Failures"),
+    ],
+    "CWE-501": [
+        ComplianceTag("PCI-DSS", "6.2.4", "Secure code · attacks on data and data structures"),
+        ComplianceTag("OWASP", "A04:2021", "Insecure Design"),
+    ],
+    "CWE-614": [
+        ComplianceTag("OWASP", "A05:2021", "Security Misconfiguration (cookies)"),
+        ComplianceTag("LFPDPPP", "Art. 19", "Medidas de seguridad"),
+    ],
+    "CWE-643": [
+        ComplianceTag("PCI-DSS", "6.2.4", "Secure code · XPath injection prevention"),
+        ComplianceTag("OWASP", "A03:2021", "Injection (XPath)"),
+    ],
+    "CWE-918": [
+        ComplianceTag("PCI-DSS", "6.2.4", "Secure code · validate destination of server requests"),
+        ComplianceTag("OWASP", "A10:2021", "Server-Side Request Forgery"),
+    ],
+    "CWE-1336": [
+        ComplianceTag("PCI-DSS", "6.2.4", "Secure code · template injection prevention"),
+        ComplianceTag("OWASP", "A03:2021", "Injection (templates)"),
+    ],
     "CWE-200": [
         ComplianceTag("LFPDPPP", "Art. 19", "Confidencialidad de datos personales"),
         ComplianceTag("LGPDP", "Art. 31", "Medidas de seguridad sujetos obligados"),
@@ -113,6 +152,15 @@ def group_findings_by_framework(
     return groups
 
 
+def without_framework(findings: Iterable[Finding]) -> str:
+    """Los hallazgos que no están en ninguna tabla. Sin decirlo, quien lee el informe creería que no existen."""
+    counts = Counter(f.cwe for f in findings if not tags_for(f.cwe))
+    if not counts:
+        return ""
+    names = ", ".join(f"{cwe} ({n})" for cwe, n in sorted(counts.items()))
+    return f"{sum(counts.values())} hallazgos no tienen marco asignado y hay que revisarlos aparte: {names}."
+
+
 def render_compliance_report_html(
     findings: Iterable[Finding],
     project_name: str = "project",
@@ -120,6 +168,8 @@ def render_compliance_report_html(
     """HTML printable con tabla por marco · convertible a PDF."""
     findings_list = list(findings)
     groups = group_findings_by_framework(findings_list)
+    project_name = escape(project_name)
+    aside = f"<p>{escape(without_framework(findings_list))}</p>"
     from datetime import datetime, timezone
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -151,7 +201,7 @@ def render_compliance_report_html(
         '</div>'
     )
     if not groups:
-        return head + "<p><em>Sin findings mapeados.</em></p></body></html>"
+        return head + f"<p><em>Sin findings mapeados.</em></p>{aside}</body></html>"
 
     parts: list[str] = [head]
     for framework in sorted(groups.keys()):
@@ -162,9 +212,9 @@ def render_compliance_report_html(
         for finding, tag in items[:50]:
             parts.append(
                 f'<tr><td>{tag.requirement}</td><td>{tag.description}</td>'
-                f'<td class="sev-{finding.severity}">{finding.severity}</td>'
-                f'<td>{finding.cwe}</td>'
-                f'<td><code>{finding.file}:{finding.line}</code></td></tr>'
+                f'<td class="sev-{escape(finding.severity)}">{escape(finding.severity)}</td>'
+                f'<td>{escape(finding.cwe)}</td>'
+                f'<td><code>{escape(finding.file)}:{finding.line}</code></td></tr>'
             )
         if len(items) > 50:
             parts.append(f'<tr><td colspan="5"><em>... y {len(items) - 50} mas ...</em></td></tr>')
@@ -180,7 +230,7 @@ def render_compliance_report_html(
             f'<tr><td>{framework}</td><td>{len(items)}</td>'
             f'<td class="sev-{top_sev}">{top_sev}</td></tr>'
         )
-    parts.append("</tbody></table>")
+    parts.append(f"</tbody></table>{aside}")
     parts.append(
         '<div class="footer">'
         'Generado por AIOS compliance module · marcos LFPDPPP · '
@@ -233,9 +283,10 @@ def render_compliance_report(
         "",
     ]
 
+    aside = without_framework(findings_list)
     if not groups:
         lines.append("_Sin findings mapeados a marcos regulatorios._")
-        return "\n".join(lines)
+        return "\n".join([*lines, *([aside] if aside else [])])
 
     # Ordenar por framework name
     for framework in sorted(groups.keys()):
@@ -270,4 +321,4 @@ def render_compliance_report(
         )
         lines.append(f"| {framework} | {len(items)} | {top_sev} |")
 
-    return "\n".join(lines)
+    return "\n".join([*lines, *(["", aside] if aside else [])])

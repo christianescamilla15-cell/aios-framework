@@ -11,8 +11,9 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Optional
 
 from . import library as lib
-from .values import (NOTHING, PLACE, Bound, Class, DictCell, Dirt, Func, Hostile, Known, ListCell, Module, ObjCell, Opaque,
-                     Ref, State, Stop, Unknown, Value, dirt_of, first_dirt, hashable, join, known)
+from .values import (NOTHING, NUMBER, PLACE, Bound, Class, DictCell, Dirt, Func, Hostile, Known, ListCell, Module,
+                     ObjCell, Opaque, Ref, State, Stop, Unknown, Value, dirt_of, first_dirt, hashable, join, known, slot,
+                     strongest)
 
 if TYPE_CHECKING:
     from .walker import Walker
@@ -144,7 +145,13 @@ class Expressions:
             if too_big(op, a.value, b.value):
                 return (Unknown("", dirt),)
             return self.compute(_BINARY.get(type(op), operator.matmul), [(a,), (b,)], {}, st)
-        return (Unknown("", dirt),)
+        if isinstance(op, ast.Mult) and dirt is None:
+            for each in (a, b):                 # `"?, " * len(ids)` o `["?"] * len(ids)`: cuántas veces, no se sabe
+                if _is_text(each) and isinstance(each, Known):
+                    return (each,)
+                if isinstance(each, Ref) and isinstance(content := self.cell(each, st), ListCell):
+                    return self.new(ListCell((), join(*content.items, content.rest), content.kind), st)
+        return NUMBER if NUMBER[0] in (a, b) and dirt is None else (Unknown("", dirt),)
 
     def percent(self: "Walker", template: Known, args: Any, st: State) -> Value:
         """`"… %s" % valores`"""
@@ -210,9 +217,9 @@ class Expressions:
                 except Opaque:
                     return Known(PLACE)
             dirt = first_dirt(v for _, v in content.fields)
-            return Known(self.sample if dirt and content.name else PLACE, dirt if content.name else None)
-        out = self.sample if dirt is not None else PLACE
-        return Known(out.encode() if as_bytes else out, dirt)
+            return self.says(dirt) if dirt and content.name else Known(PLACE)
+        out = self.written(alt) if dirt is not None else Known("7" if alt == NUMBER[0] else PLACE)
+        return replace(out, value=out.value.encode()) if as_bytes else out
 
     def bare(self: "Walker", alt: Any, st: State) -> Any:
         if isinstance(alt, Known):
@@ -221,16 +228,17 @@ class Expressions:
 
     def pick(self, value: Value, _st: State) -> Any:
         """Un solo valor cuando hacen falta datos concretos: primero el que viene de fuera."""
-        return next((a for a in value if (d := dirt_of(a)) is not None and d.kind == "outside"), value[0])
+        found = first_dirt([value])
+        return next((a for a in value if found is not None and dirt_of(a) == found), value[0])
 
     def plain(self: "Walker", alt: Any, st: State, dirts: list[Dirt], depth: int = 0) -> Any:
         """Un objeto normal de Python con el mismo contenido, para dárselo a una función de verdad."""
+        if isinstance(alt, Hostile) or isinstance(alt, Unknown) and alt.dirt is not None:
+            alt = self.written(alt)
         if (dirt := dirt_of(alt)) is not None:
             dirts.append(dirt)
         if isinstance(alt, Known):
             return alt.value
-        if isinstance(alt, Hostile) or isinstance(alt, Unknown) and alt.dirt is not None:
-            return self.sample
         if isinstance(alt, Ref) and depth < 5:
             content = self.cell(alt, st)
             if isinstance(content, ListCell) and content.rest is None:
@@ -265,7 +273,7 @@ class Expressions:
             dirts: list[Dirt] = []
             try:
                 plain = [self.plain(a, st, dirts) for a in combo]
-                dirt = next((d for d in dirts if d.kind == "outside"), dirts[0] if dirts else None)
+                dirt = strongest(dirts)
                 result = fn(*plain[:len(args)], **dict(zip(names, plain[len(args):])))
                 out.append(self.lift(result, dirt if keep_free else _part(dirt), st))
             except Opaque:
@@ -273,6 +281,7 @@ class Expressions:
             except Exception:                   # noqa: BLE001 · la función falló, igual que fallaría en el programa
                 failed = True
                 broke = broke or next(iter(dirts), None)
+        self.blame(broke, "falló")
         if self.free and broke is not None:     # con otro texto sí habría funcionado
             out.append((Unknown("", broke),))
         if not out:
@@ -300,25 +309,44 @@ class Expressions:
 
     def _compare(self: "Walker", op: ast.cmpop, a: Any, b: Any, st: State) -> Value:
         if isinstance(a, Hostile) and (isinstance(b, Ref) or isinstance(b, Known) and isinstance(b.value, str)):
-            a = Known(self.sample, a.dirt)      # comparado con un texto, se porta como texto
+            a = self.written(a)                 # comparado con un texto, se porta como texto
         if isinstance(b, Hostile) and isinstance(a, Known) and isinstance(a.value, str) and not a.value.isidentifier():
-            b = Known(self.sample, b.dirt)      # `";" in dato` revisa un texto; `"nombre" in dato`, un diccionario
+            b = self.written(b)                 # `";" in dato` revisa un texto; `"nombre" in dato`, un diccionario
         dirt = first_dirt([(a,), (b,)])
         self.learn(a, b)
         negated = isinstance(op, (ast.NotIn, ast.IsNot, ast.NotEq))
         if isinstance(op, (ast.In, ast.NotIn)) and isinstance(b, Ref):
+            self._expect(b, a, st)
             found = self._contains(b, a, st)
             return known(found is not negated, dirt) if found is not None else (Unknown("", dirt),)
         if isinstance(a, Known) and isinstance(b, Known):
+            if dirt is not None and dirt.guess and (a.value in (None, True, False) or b.value in (None, True, False)):
+                return (Unknown("", dirt),)     # `revisa(dato) is None`: no se sabe qué devuelve
             try:
                 return known(bool(_COMPARE[type(op)](a.value, b.value)), dirt)
             except TypeError as error:
                 raise Stop from error
+        if (same := self._stands_for(op, a, b)) is not None:
+            return known(same is not negated, dirt)
         nothing = [x for x in (a, b) if isinstance(x, Known) and x.value is None]
         solid = [x for x in (a, b) if isinstance(x, (Ref, Func, Class, Module, Bound))]
         if nothing and solid and isinstance(op, (ast.Is, ast.Eq, ast.IsNot, ast.NotEq)):
             return known(negated)
         return (Unknown("", dirt),)
+
+    def _stands_for(self: "Walker", op: ast.cmpop, a: Any, b: Any) -> Optional[bool]:
+        """Comparado con algo que sólo se sabe al correr: una clave, una lista de la configuración. Quien usa bien el
+        programa trae ese valor, que aquí se representa con `PLACE`; quien ataca no lo adivina."""
+        if self.free or not isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)):
+            return None
+        for sent, other in ((a, b), (b, a)):
+            if isinstance(other, Unknown) and other.dirt is None and isinstance(sent, (Known, Hostile)) and (
+                    d := dirt_of(sent)) is not None and d.sent and not d.guess:
+                text = str(self.written(sent).value if isinstance(sent, Hostile) else sent.value)
+                place = "7" if other == NUMBER[0] else PLACE
+                self.ask(d, place, f"https://{place}/", f"abcd@{place}", f"abcd.{place}")
+                return place in text if other is a and isinstance(op, (ast.In, ast.NotIn)) else text == place
+        return None
 
     def _contains(self: "Walker", container: Ref, needle: Any, st: State) -> Optional[bool]:
         content = self.cell(container, st)
@@ -340,6 +368,20 @@ class Expressions:
                 word = fixed.value.decode("latin-1") if isinstance(fixed.value, bytes) else fixed.value
                 if isinstance(word, str) and 0 < len(word) <= 80:
                     self.words.setdefault(word)
+                    self.ask(dirt_of(dirty), word)
+                elif isinstance(word, int) and not isinstance(word, bool) and abs(word) < 10**9:
+                    # `int(dato) > 5` o `len(dato) == 5`
+                    self.ask(dirt_of(dirty), str(word), str(word + 1), str(word - 1), "1" * word if word <= 60 else None)
+
+    def _expect(self: "Walker", options: Ref, needle: Any, st: State) -> None:
+        """`dato in ("asc", "desc")` y `TABLA[dato]`: lo que el código espera en esa entrada."""
+        content = self.cell(options, st)
+        if dirt_of(needle) is None or not isinstance(content, (ListCell, DictCell)):
+            return
+        named = [k for k, _ in content.items] if isinstance(content, DictCell) else [
+            a.value for item in content.items for a in item if isinstance(a, Known)]
+        self.ask(dirt_of(needle), *(str(n) for n in named[:8] if isinstance(n, (str, int))))
+        self.blame(dirt_of(needle), getattr(needle, "value", None) in named)
 
     # ── Colecciones ───────────────────────────────────────────────────────────────────────────────────
 
@@ -461,7 +503,9 @@ class Expressions:
                 return keys + ([NOTHING] if content.rest else []), content.rest is None
             return [NOTHING], False
         if isinstance(alt, Hostile):
-            return [self.typed(alt.dirt) if alt.kind == "map" else (alt,)], False
+            if alt.dirt.input == self.aim:      # lo que se ataca es un texto: se recorre letra por letra
+                return self._elements(self.written(alt), st)
+            return [self.inside(alt, "[]")], (self.aim or "").startswith(f"{alt.dirt.input}[]")
         if isinstance(alt, Unknown) and alt.dirt is not None:
             return [(alt,)], False
         return [NOTHING], False
@@ -483,12 +527,22 @@ class Expressions:
             raise Stop
         return join(*out)
 
+    def inside(self: "Walker", owner: Hostile, key: str) -> Value:
+        """Uno de los datos de un formulario o de un JSON. Cada uno es una entrada distinta."""
+        dirt = self.aimed(owner.dirt.at(key))
+        self.opened.add(owner.dirt.input)
+        if owner.kind == "map":
+            return self.typed(dirt)
+        self.says(dirt)
+        return (replace(owner, dirt=dirt),)
+
     def _slice(self: "Walker", alt: Any, bounds: list[Value], st: State) -> Value:
-        fixed = [b[0].value if len(b) == 1 and isinstance(b[0], Known) else Opaque for b in bounds]
+        fixed = [b[0].value if len(b) == 1 and isinstance(b[0], Known) and isinstance(b[0].value, (int, type(None)))
+                 else Opaque for b in bounds]
         if Opaque not in fixed:
             cut = slice(*fixed)
             if isinstance(alt, Hostile) and alt.kind != "file":
-                alt = Known(self.sample, alt.dirt)
+                alt = self.written(alt)
             if isinstance(alt, Known) and isinstance(alt.value, (str, bytes, tuple)):
                 return known(alt.value[cut], _part(alt.dirt))
             if isinstance(alt, Ref) and isinstance(content := self.cell(alt, st), ListCell) and content.rest is None:
@@ -508,9 +562,9 @@ class Expressions:
         if isinstance(alt, Ref):
             return self._item_of(alt, key, st)
         if isinstance(alt, Hostile):
-            return self.typed(alt.dirt) if alt.kind == "map" else (alt,)
+            return self.inside(alt, slot(key))
         if isinstance(alt, Unknown) and alt.name in lib.REQUESTS:
-            return self.typed(self.outside("web", "request"))
+            return self.typed(self.outside("web", "request").at(slot(key)))
         self.maybe(st)
         return (Unknown("" if alt.__class__ is not Unknown or not alt.name else f"{alt.name}[]", dirt_of(alt)),)
 
@@ -522,12 +576,16 @@ class Expressions:
                     return content.items[key.value]
                 if content.rest is None:
                     raise Stop
+                if not self.free and len(content.rest) == 1 and isinstance(content.rest[0], Known) and content.rest[0].dirt:
+                    return self.typed(content.rest[0].dirt.at(slot(key)))       # `sys.argv[1]` no es `sys.argv[2]`
             return join(*content.items, content.rest) if content.items or content.rest else NOTHING
         if isinstance(content, DictCell):
+            self._expect(ref, key, st)
             if isinstance(key, Known) and not (self.free and key.dirt is not None) and (
                     found := content.get(key.value)) is not None:
                 return found
-            if isinstance(key, Known) and content.rest is None and key.dirt is None:
+            if isinstance(key, Known) and content.rest is None and not (self.free and key.dirt is not None):
+                self.blame(key.dirt, "falta")
                 raise Stop
             values = [v for _, v in content.items]
             return join(*values, content.rest) if values or content.rest else NOTHING
@@ -558,7 +616,7 @@ class Expressions:
         if isinstance(alt, Hostile):
             if alt.kind == "file":
                 return self.typed(alt.dirt) if attr in ("filename", "content_type", "name") else (Bound(alt, attr),)
-            return (Bound(alt, attr),) if attr in _OBJECT_METHODS or attr in lib.TEXT_METHODS else (alt,)
+            return (Bound(alt, attr),) if attr in _OBJECT_METHODS or attr in lib.TEXT_METHODS else self.inside(alt, f".{attr}")
         if isinstance(alt, Known):
             return self._attribute_known(alt, attr, st)
         if isinstance(alt, Unknown):
@@ -601,7 +659,7 @@ class Expressions:
     def _attribute_outside(self: "Walker", alt: Unknown, attr: str) -> Value:
         name = f"{alt.name or '?'}.{attr}"
         if alt.name in lib.REQUESTS:
-            label = f"request.{attr}"
+            label = f"request.{attr}()" if attr.startswith(("get_", "build_")) else f"request.{attr}"
             if attr in ("path", "path_info"):
                 return self.path_text()
             if attr in lib.REQUEST_MAPS:
@@ -611,7 +669,8 @@ class Expressions:
             if attr in lib.REQUEST_TEXTS:
                 return self.typed(self.outside("web", label))
             if attr in lib.REQUEST_BYTES:
-                return known(self.sample.encode(), self.outside("web", label))
+                said = self.says(self.outside("web", label))
+                return known(said.value.encode(), said.dirt)
             if attr == "stream":
                 return (Unknown(name, self.outside("web", label)),)
         if name in lib.CONSTANTS:

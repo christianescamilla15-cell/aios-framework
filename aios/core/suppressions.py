@@ -34,7 +34,7 @@ from datetime import date
 from pathlib import Path
 from typing import Iterable, Optional
 
-from .security_gate import Finding
+from .security_gate import Finding, by_severity, group_findings
 
 
 _SUPPRESSIONS_FILE = "aios-suppressions.json"
@@ -126,7 +126,7 @@ class Suppression:
         try:
             exp = date.fromisoformat(self.expires_at)
         except ValueError:
-            return False
+            return True  # una fecha que no se entiende no puede dejar un permiso para siempre
         return (today or date.today()) > exp
 
 
@@ -231,3 +231,9 @@ def add_suppression(root: Path, suppression: Suppression) -> Path:
 
 def list_expired(suppressions: list[Suppression], today: Optional[date] = None) -> list[Suppression]:
     return [s for s in suppressions if s.is_expired(today)]
+
+
+def open_findings(findings: Iterable[Finding], root: Path) -> tuple[list[Finding], int]:
+    """Lo que falta corregir, agrupado y con lo más grave primero, y cuántos hallazgos tienen una excepción vigente."""
+    active, waived = apply_suppressions(findings, load_suppressions(root))
+    return sorted(group_findings(active), key=by_severity), len(waived)

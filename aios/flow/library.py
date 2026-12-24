@@ -23,7 +23,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Optional
 
 HERE = "/srv/app"                               # carpeta donde se supone que corre el programa analizado
 
@@ -70,6 +70,10 @@ def _sinks(rule: str, args: tuple[Any, ...], names: str) -> None:
 _sinks("FLOW-COMMAND", (0, "command", "cmd"),
        "os.system os.popen subprocess.getoutput subprocess.getstatusoutput asyncio.create_subprocess_shell "
        "commands.getoutput commands.getstatusoutput")
+_sinks("FLOW-PROGRAM", (0, "file", "path", "program"),
+       "os.execv os.execve os.execvp os.execvpe os.execl os.execle os.execlp os.execlpe os.posix_spawn os.posix_spawnp "
+       "asyncio.create_subprocess_exec")
+_sinks("FLOW-PROGRAM", (1, "file", "path"), "os.spawnv os.spawnve os.spawnvp os.spawnvpe os.spawnl os.spawnle os.spawnlp os.spawnlpe")
 _sinks("FLOW-CODE", (0, "source"), "eval exec compile")
 _sinks("FLOW-TEMPLATE", (0, "source", "template_string"),
        "flask.render_template_string jinja2.Template jinja2.Environment().from_string mako.template.Template "
@@ -121,6 +125,16 @@ LOOKS_DB = re.compile(r"(?i)cur(sor)?\b|conn|connect|session|engine|sqlite|psyco
 LOOKS_LDAP = re.compile(r"\(\s*[&|!(]|\([\w;-]+\s*[~<>]?=")
 LOOKS_XML = re.compile(r"(?i)etree|xml|\broot\b|\btree\b")
 
+# Destinos que no deberían armarse pegando texto, venga de donde venga. Si llega algo que no se sabe de dónde salió
+# (una cola, un archivo, el argumento de una función que nadie llama), se avisa, en gravedad baja y diciendo que no se sabe.
+UNTRACED = {"FLOW-SQL": "UNTRACED-SQL", "FLOW-COMMAND": "UNTRACED-COMMAND", "FLOW-CODE": "UNTRACED-CODE",
+            "FLOW-DESERIALIZE": "UNTRACED-DESERIALIZE"}
+PASTES = {"execute", "executemany", "executescript", "exec_driver_sql", "raw", "read_sql", "read_sql_query", "RawSQL",
+          "system", "popen", "getoutput", "getstatusoutput", "create_subprocess_shell", "exec_command", "subprocess", "Popen",
+          "check_output", "check_call", "eval", "exec", "pickle", "cPickle", "dill", "cloudpickle", "marshal", "shelve",
+          "jsonpickle", "joblib", "read_pickle", "unsafe_load"}
+COUNTS = {"int", "float", "len", "ord", "abs", "round", "hash", "id", "bool", "divmod", "sum"}
+
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh"}
 SHELL_FLAGS = {"-c", "/c", "/C", "-Command", "-lc", "-ic"}
 RUNNERS = {f"subprocess.{f}" for f in ("run", "call", "check_call", "check_output", "Popen")}
@@ -152,6 +166,29 @@ def secure_filename(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "", joined).strip("._")
 
 
+def safe_join(folder: Any, *names: str) -> Optional[str]:
+    """La de Werkzeug: None si la ruta se sale de la carpeta."""
+    clean = [posixpath.normpath(name) if name else "" for name in names]
+    if any(name.startswith(("/", "../")) or name == ".." for name in clean):
+        return None
+    return posixpath.join(str(folder) or ".", *clean)
+
+
+def _safe_join_or_fail(folder: Any, *names: str) -> str:
+    """La de Django, que en ese caso lanza un error."""
+    found = safe_join(folder, *names)
+    if found is None:
+        raise ValueError(names)
+    return found
+
+
+def _safe_url(url: Any, *_rest: Any, **_options: Any) -> bool:
+    """La de Django: sí a una dirección de este mismo sitio."""
+    clean = str(url or "").strip().replace("\\", "/")
+    parts = urllib.parse.urlsplit(clean)
+    return bool(clean) and not clean.startswith("///") and not parts.netloc and not parts.scheme
+
+
 def _escape_ldap(text: str) -> str:
     return "".join(f"\\{ord(c):02x}" if c in "\\*()\0" else c for c in text)
 
@@ -181,6 +218,9 @@ PURE: dict[str, Callable[..., Any]] = {
        ("quote", "quote_plus", "unquote", "unquote_plus", "urlparse", "urlsplit", "urljoin", "urlencode", "urlunparse",
         "urlunsplit", "parse_qs", "parse_qsl")},
     "werkzeug.utils.secure_filename": secure_filename, "django.utils.text.get_valid_filename": secure_filename,
+    **{f"{m}.safe_join": safe_join for m in ("werkzeug.utils", "werkzeug.security", "flask", "flask.helpers")},
+    "django.utils._os.safe_join": _safe_join_or_fail,
+    "django.utils.http.url_has_allowed_host_and_scheme": _safe_url, "django.utils.http.is_safe_url": _safe_url,
     "ldap3.utils.conv.escape_filter_chars": _escape_ldap, "ldap.filter.escape_filter_chars": _escape_ldap,
     "json.dumps": json.dumps, "json.loads": json.loads,
     "base64.b64encode": base64.b64encode, "base64.b64decode": base64.b64decode, "base64.b32encode": base64.b32encode,
@@ -213,13 +253,14 @@ ENCODINGS: dict[str, Callable[[str], str]] = {
     "b64": lambda s: base64.b64encode(s.encode()).decode(),
     "b64 sin =": lambda s: base64.b64encode((" " * (-len(s.encode()) % 3) + s).encode()).decode(), "b32": lambda s: base64.b32encode(s.encode()).decode(),
     "hex": lambda s: s.encode().hex(), "quote": lambda s: "".join(f"%{b:02X}" for b in s.encode()),
-    "html": lambda s: "".join(f"&#{ord(c)};" for c in s)}
+    "html": lambda s: "".join(f"&#{ord(c)};" for c in s),
+    "json": lambda s: json.dumps(s, ensure_ascii=False)}
 
 
 def encodings_for(decoder: str) -> tuple[str, ...]:
     last = decoder.rsplit(".", 1)[-1]
     kinds = {"b64decode": ("b64", "b64 sin ="), "b32decode": ("b32",), "hex": ("hex",), "b16decode": ("hex",),
-             "unquote": ("quote",), "unescape": ("html",)}
+             "unquote": ("quote",), "unescape": ("html",), "loads": ("json",), "safe_load": ("json",), "literal_eval": ("json",)}
     return next((kind for word, kind in kinds.items() if word in last), ())
 
 

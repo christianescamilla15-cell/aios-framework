@@ -58,9 +58,23 @@ class Walker(Expressions, Calls):
 
     _cells = itertools.count(1)
 
-    def __init__(self, project: Any, sample: str = "abcd", free: bool = False):
+    def __init__(self, project: Any, sample: str = "abcd", free: bool = False, given: Optional[dict[str, str]] = None,
+                 aim: Optional[str] = None):
         self.project, self.sample, self.free = project, sample, free
+        self.given = given or {}                # texto que trae cada entrada, cuando no es `sample`
+        self.aim = aim                          # la entrada que se ataca; las demás cuentan como datos del programa
+        self.inputs: dict[str, dict[str, None]] = {}    # entradas que se leyeron → textos que el código espera en ellas
+        self.sent: dict[str, str] = {}          # lo que trajo cada una
+        self.parsed: set[str] = set()           # las que traen un JSON escrito como texto
+        self.opened: set[str] = set()           # las que se leyeron por partes: `datos["folio"]`
+        self.decided: dict[str, None] = {}      # entradas que decidieron por dónde seguir, la última al final
+        self.path = 0                           # resumen de esas decisiones: dos recorridos iguales dan el mismo número
+        # Condiciones que dependen del dato y no se pudieron resolver; se siguieron las dos ramas. Y las que ya se fijaron.
+        self.supposed: dict[tuple[str, int, str], None] = {}
+        self.forced: dict[tuple[str, int, str], bool] = {}
+        self.passed: dict[str, None] = {}       # `revisa(dato)` suelto: si no le gusta, lanza un error que no se ve venir
         self.hits: list[Hit] = []
+        self.visited: set[tuple[str, str, int]] = set()     # destinos por los que pasó, aunque no llevaran nada de fuera
         self.words: dict[str, None] = {}        # textos con los que el código compara lo que llega
         self.found: list[Func] = []             # funciones definidas durante el recorrido
         self.frames: list[Frame] = []
@@ -128,11 +142,44 @@ class Walker(Expressions, Calls):
 
     def outside(self, origin: str, label: str) -> Dirt:
         self.sources += 1
-        return Dirt("outside", origin, label, ((self.file, self.line),))
+        return self.aimed(Dirt("outside", origin, label, ((self.file, self.line),)))
+
+    def aimed(self, dirt: Dirt) -> Dirt:
+        """Si se ataca una sola entrada, lo que traen las demás no cuenta como ataque."""
+        kind = "outside" if self.aim in (None, dirt.input) else "given"
+        return replace(dirt, kind=kind) if dirt.sent and dirt.kind != kind else dirt
+
+    def says(self, dirt: Dirt) -> Known:
+        """Lo que trae esa entrada en este recorrido."""
+        name = dirt.input
+        self.inputs.setdefault(name, {})
+        self.sent[name] = text = self.given.get(name, self.sample)
+        return Known(text, self.aimed(dirt))
+
+    def written(self, alt: Any) -> Known:
+        """Un dato de fuera usado como texto. Si en este recorrido es una lista o un objeto, eso falla."""
+        if isinstance(alt, Hostile) and (self.aim or "").startswith(f"{alt.dirt.input}["):
+            raise Stop
+        return self.says(alt.dirt)
 
     def typed(self, dirt: Dirt) -> Value:
         """El texto que escribe quien está afuera."""
-        return known(self.sample, dirt)
+        return (self.says(dirt),)
+
+    def ask(self, dirt: Optional[Dirt], *texts: Optional[str]) -> None:
+        """El código espera uno de estos textos en esa entrada."""
+        if dirt is not None and dirt.kind == "outside":
+            self.inputs.setdefault(dirt.input, {}).update(dict.fromkeys(t for t in texts if t is not None and len(t) <= 80))
+
+    def blame(self, dirt: Optional[Dirt], outcome: Any) -> None:
+        """De lo que trajo esa entrada dependió por dónde siguió el programa."""
+        if dirt is not None and dirt.sent:
+            self.path = hash((self.path, self.line, dirt.input, outcome))
+            self.decided.pop(dirt.input, None)
+            self.decided[dirt.input] = None
+
+    def visit(self, rule: str, line: Optional[int] = None) -> None:
+        self.visited.add((rule, self.file, line or self.line))
 
     def record(self, rule: str, text: str, dirt: Optional[Dirt], line: Optional[int] = None) -> None:
         if dirt is not None and dirt.origin == "local" and rule not in lib.LOCAL_RULES:
@@ -160,8 +207,9 @@ class Walker(Expressions, Calls):
 
     def _truth(self, alt: Any, st: State) -> Optional[bool]:
         if isinstance(alt, Known):
-            if self.free and alt.dirt is not None:
-                return None
+            if alt.dirt is not None and (self.free or alt.dirt.guess and isinstance(alt.value, (str, bytes))):
+                return None                     # `es_valido(dato)`, de una función que no se conoce, no es un texto
+            self.blame(alt.dirt, bool(alt.value))
             return bool(alt.value)
         if isinstance(alt, (Hostile, Unknown)):
             return None
@@ -208,7 +256,12 @@ class Walker(Expressions, Calls):
         return names
 
     def _decide(self, test: ast.expr, st: State) -> tuple[Optional[State], Optional[State]]:
-        outcome = self.truth(self.ev(test, st), st)
+        value = self.ev(test, st)
+        outcome = self.truth(value, st)
+        if outcome is None and not self.free and first_dirt([value]) is not None:
+            key = (self.file, self.line, " ".join(ast.unparse(test).split()))
+            outcome = self.forced.get(key)
+            self.supposed[key] = None
         if outcome is not None:
             return (st, None) if outcome else (None, st)
         yes, no = st, st.copy()
@@ -257,7 +310,9 @@ class Walker(Expressions, Calls):
         return st
 
     def do_Expr(self, node: ast.Expr, st: State) -> State:
-        self.ev(node.value, st)
+        for alt in self.ev(node.value, st):
+            if isinstance(alt, Unknown) and alt.dirt is not None and alt.dirt.kind == "about":
+                self.passed[alt.name] = None
         return st
 
     def do_Assign(self, node: ast.Assign, st: State) -> State:
@@ -420,6 +475,17 @@ class Walker(Expressions, Calls):
     do_AsyncWith = do_With
 
     def do_Match(self, node: ast.Match, st: State) -> Optional[State]:
+        name = next((n for n in self._names(node.subject) if len(st.env.get(n, ())) > 1), None)
+        if name is None:
+            return self._cases(node, st)
+        ends = []                               # una variable con varios valores posibles: se prueba con cada uno
+        for alt in st.env[name]:
+            each = st.copy()
+            each.env[name] = (alt,)
+            ends.append(self._cases(node, each))
+        return join_states(*ends)
+
+    def _cases(self, node: ast.Match, st: State) -> Optional[State]:
         subject = self.ev(node.subject, st)
         ends: list[Optional[State]] = []
         on: Optional[State] = st
@@ -567,6 +633,7 @@ class Walker(Expressions, Calls):
                 self.secret(k.value, value)
         for alt in self.ev(target.value, st):
             if isinstance(alt, Unknown) and alt.name in lib.SESSIONS:
+                self.visit("FLOW-SESSION")
                 for part in (*key, *value):
                     if (dirt := dirt_of(part)) is not None and dirt.kind == "outside":
                         self.record("FLOW-SESSION", str(self.text(part, st).value), dirt)
@@ -619,6 +686,7 @@ class Walker(Expressions, Calls):
         fixed = "<" not in self.route and "{" not in self.route
         if fixed:
             return known(self.route)
-        text = lib.re.sub(r"<[^>]*>|\{[^}]*\}", lambda _m: self.sample, self.route)
-        return known(text, self.outside("web", "request.path"))
+        dirt = self.outside("web", "request.path")
+        said = self.says(dirt)
+        return known(lib.re.sub(r"<[^>]*>|\{[^}]*\}", lambda _m: said.value, self.route), said.dirt)
 

@@ -11,8 +11,10 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Optional
 
 from . import library as lib
-from .values import (NONE, NOTHING, Bound, Class, DictCell, Dirt, Func, Hostile, Known, ListCell, Module, ObjCell, Ref, State,
-                     Stop, Unknown, Value, alike, dirt_of, first_dirt, hashable, join, join_states, known)
+from .samples import example
+from .values import (NONE, NOTHING, NUMBER, PLACE, Bound, Class, DictCell, Dirt, Func, Hostile, Known, ListCell, Module,
+                     ObjCell, Ref, State, Stop, Unknown, Value, alike, dirt_of, first_dirt, hashable, join, join_states,
+                     known, slot, strongest)
 
 if TYPE_CHECKING:
     from .walker import Walker
@@ -24,6 +26,7 @@ _LOOKUPS = re.compile(r"(?i)^_*(get|find|query|filter|fetch|load|select|exist|ch
                       r"save|insert|update|delete|remove|send|log|info|debug|warn|error|exception|critical|print|write|exec|"
                       r"commit|add|put|post|patch|set|append|register|connect|run|call|start|stop|open|close|read|search|"
                       r"lookup|auth|login|notify|publish|enqueue|render|json|dump|first|all|one|scalar|flash|url_for)")
+_JUDGES = re.compile(r"(?i)^_*(check|valid|verif|is_|is[A-Z]|has_|allow|permit|safe|ensure|assert)")
 _COMPARED = {"startswith", "endswith", "find", "index", "rfind", "rindex", "partition", "rpartition", "count",
              "removeprefix", "removesuffix"}
 _CONFIGS = {f"configparser.{c}" for c in ("ConfigParser", "RawConfigParser", "SafeConfigParser")}
@@ -153,7 +156,7 @@ class Calls:
         for name in [*names[len(given):], *(a.arg for a in spec.kwonlyargs)]:
             value = kwargs.get(name) or func.defaults.get(name)
             if loose is not None:
-                value = join(value, tuple(a for alt in loose for a in self.typed_from(alt)))
+                value = join(value, tuple(a for alt in loose for a in self.typed_from(alt, name)))
             env[name] = self.mark(value, line) if value else NOTHING
         if spec.vararg:
             env[spec.vararg.arg] = self.new(ListCell(tuple(given[len(names):]), None, "tuple"), st)
@@ -163,9 +166,9 @@ class Calls:
                 DictCell(tuple((k, v) for k, v in kwargs.items() if k not in known_names), loose), st)
         return env
 
-    def typed_from(self: "Walker", alt: Any) -> Value:
+    def typed_from(self: "Walker", alt: Any, name: str) -> Value:
         dirt = dirt_of(alt)
-        return self.typed(dirt) if dirt is not None and dirt.kind == "outside" else (alt,)
+        return self.typed(dirt.at(f".{name}")) if dirt is not None and dirt.sent else (alt,)
 
     def create(self: "Walker", cls: Class, args: list[Value], kwargs: Kwargs, st: State) -> Value:
         if any("Enum" in name for name in cls.external_bases()):
@@ -180,7 +183,7 @@ class Calls:
         for i, (name, annotation) in enumerate(cls.fields):
             given = args[i] if i < len(args) else kwargs.get(name) or cls.env.get(name)
             if given is None and kwargs.get("**"):
-                given = tuple(a for alt in kwargs["**"] for a in self.typed_from(alt))
+                given = tuple(a for alt in kwargs["**"] for a in self.typed_from(alt, name))
             if given is not None:
                 content = content.with_field(name, NOTHING if _closed_type(annotation) else given)
         st.heap[ref.cell] = content
@@ -269,7 +272,7 @@ class Calls:
             if "**" in kwargs:
                 return (Unknown("", first_dirt(kwargs.values())),)
             raise Stop from error
-        dirt = next((d for d in dirts if d.kind == "outside"), dirts[0] if dirts else None)
+        dirt = strongest(dirts)
         return known(text, replace(dirt, free=False) if dirt else None)
 
     def _known_method(self: "Walker", owner: Known, attr: str, args: list[Value], kwargs: Kwargs, st: State) -> Value:
@@ -282,9 +285,12 @@ class Calls:
         if isinstance(value, PurePosixPath):
             if attr in ("resolve", "absolute", "expanduser"):
                 return self.compute(lib._absolute, [(owner,)], {}, st)
+            if attr in ("is_relative_to", "relative_to") and args and dirt is not None:
+                self.ask(dirt, *(f"{self.text(folder, st).value}/abcd" for folder in args[0]))
             if attr in lib.PATH_METHODS:
                 return self.compute(lambda p, *a: getattr(p, attr)(*a), [(owner,), *args], {}, st)
             if attr in lib.PATH_READS:
+                self.visit("FLOW-PATH")
                 if owner.dirt is not None and owner.dirt.kind == "outside" and (attr in lib.FOLDER_SINKS or _is_file(str(value))):
                     self.record("FLOW-PATH", str(value), owner.dirt)
                 self.maybe(st)
@@ -304,29 +310,30 @@ class Calls:
         if dirt is not None and fn in ("match", "fullmatch", "search"):
             for word in ("abcd", "1", "1234"):  # lo que un ataque pondría delante para pasar una revisión floja
                 self.words.setdefault(word)
+            self.ask(dirt, *(example(a.value) for a in args[0] if isinstance(a, Known)))
         return self.compute(getattr(re, fn), args, kwargs, st)
 
     def _hostile_method(self: "Walker", owner: Hostile, attr: str, args: list[Value], kwargs: Kwargs, node: Any,
                         st: State) -> Value:
-        text, one = self.typed(owner.dirt), (owner,)
-        value: Value = text if owner.kind == "map" else one
+        one: Value = (owner,)
         if owner.kind == "file":
             if attr == "save" and args:
                 self.sink("FLOW-PATH", (0, "dst"), args, kwargs, st)
-            return known(self.sample.encode(), owner.dirt) if attr == "read" else one
+            said = self.says(owner.dirt.at(".read()"))
+            return known(said.value.encode(), said.dirt) if attr == "read" else one
         if attr in ("get", "pop", "setdefault"):
-            return value
+            return join(*(self.inside(owner, slot(k)) for k in args[0])) if args else self.inside(owner, "[]")
         if attr in ("getlist", "getall", "get_all"):
+            text = self.typed(owner.dirt.at(slot(args[0][0]) if args else "[]"))
             return self.new(ListCell((text,), text), st)
-        if attr in ("keys", "values"):
-            inner = text if attr == "keys" else value
-            return self.new(ListCell((inner,), inner), st)
-        if attr == "items":
-            pair = self.new(ListCell((text, value), None, "tuple"), st)
-            return self.new(ListCell((pair,), pair), st)
+        if attr in ("keys", "values", "items"):
+            text = self.typed(owner.dirt.at(".keys()")) if attr != "values" else ()
+            value = self.inside(owner, "[]") if attr != "keys" else ()
+            each = text or value if attr != "items" else self.new(ListCell((text, value), None, "tuple"), st)
+            return self.new(ListCell((each,), each), st)
         if attr in ("to_dict", "copy", "dict", "model_dump", "json", "update"):
             return one
-        return self._text_method(Known(self.sample, owner.dirt), attr, args, kwargs, node, st)
+        return self._text_method(self.written(owner), attr, args, kwargs, node, st)
 
     def _list_method(self: "Walker", ref: Ref, content: ListCell, attr: str, args: list[Value], st: State) -> Value:
         items, rest = list(content.items), content.rest
@@ -369,6 +376,7 @@ class Calls:
             default = args[1] if len(args) > 1 else NONE
             out: list[Optional[Value]] = []
             for key in args[0]:
+                self._expect(ref, key, st)
                 if isinstance(key, Known) and hashable(key.value) and not (self.free and key.dirt is not None):
                     found = content.get(key.value)
                     out.append(found if found is not None else join(content.rest, default) if content.rest else default)
@@ -466,7 +474,12 @@ class Calls:
         if name in lib.IDENTITY:
             return args[0] if args else NOTHING
         if name in lib.PARSERS and args and (dirt := first_dirt([args[0]])) is not None and (self.free or dirt.free):
-            return (Hostile(dirt),)             # quien ataca arma el JSON completo; si ya lo tocaron, se lee de verdad
+            self.decoders.add(name)
+            if dirt.input != self.aim:          # quien ataca arma el JSON completo; si ya lo tocaron, se lee de verdad
+                self.parsed.add(dirt.input)
+                return (Hostile(dirt),)
+            if name not in lib.PURE:            # un YAML sin llaves es ese mismo texto
+                return args[0]
         if name.startswith("re.") and last in lib.PATTERN_METHODS:
             return self._regex(last, args, kwargs, st)
         if name in lib.DECODERS and args and first_dirt([args[0]]) is not None:
@@ -483,7 +496,7 @@ class Calls:
         wants_bytes = name.startswith(("base64.", "binascii.", "bytes.", "zlib.", "gzip."))
         out = []
         for alt in (a for a in value if dirt_of(a) is not None):
-            text = alt.value if isinstance(alt, Known) else self.sample
+            text = alt.value if isinstance(alt, Known) else self.says(dirt_of(alt)).value
             if wants_bytes and isinstance(text, str):
                 text = text.encode()
             elif not wants_bytes and isinstance(text, bytes):
@@ -492,7 +505,7 @@ class Calls:
         return tuple(out)
 
     def _pure(self: "Walker", name: str, args: list[Value], kwargs: Kwargs, st: State) -> Value:
-        if name in ("str", "pathlib.Path", "pathlib.PurePath", "os.path.join") or name.startswith("os.path."):
+        if name in ("str", "pathlib.Path", "pathlib.PurePath") or name.startswith("os.path.") or "safe_join" in name:
             args = [tuple(self.text(a, st) if not (isinstance(a, Known) and isinstance(a.value, (bytes, PurePosixPath, int)))
                           and not isinstance(a, Ref) or name == "str" and not isinstance(a, Known) else a for a in v)
                     for v in args]
@@ -502,21 +515,22 @@ class Calls:
         if name in ("pow",) or name == "int" and any(isinstance(a, Known) and isinstance(a.value, str) and len(a.value) > 300
                                                      for v in args for a in v):
             return (Unknown("", first_dirt(args)),)
-        return self.compute(lib.PURE[name], args, {k: v for k, v in kwargs.items() if k != "**"}, st,
-                            keep_free=name in ("str", "bytes"))
+        out = self.compute(lib.PURE[name], args, {k: v for k, v in kwargs.items() if k != "**"}, st,
+                           keep_free=name in ("str", "bytes"))
+        return NUMBER if name in lib.COUNTS and out == NOTHING else out
 
     def _unknown_result(self: "Walker", name: str, args: list[Value], kwargs: Kwargs) -> Value:
         """De una función que no se conoce se supone lo peor: que devuelve lo que recibió. Salvo si por su nombre consulta o
         guarda, porque entonces lo que devuelve es otra cosa."""
         last = name.rsplit(".", 1)[-1]
-        if name in lib.SINKS and lib.SINKS[name][0] == "FLOW-XSS":
+        if name in lib.SINKS and lib.SINKS[name][0] in ("FLOW-XSS", "FLOW-REDIRECT"):
             return (Unknown(f"{name}()"),)      # una respuesta: lo que traía ya se juzgó al armarla
         dirty = next((a for v in (*args, *kwargs.values()) for a in v
                       if (d := dirt_of(a)) is not None and d.kind == "outside"), None)
         if dirty is None or _LOOKUPS.match(last):
-            return (Unknown(f"{name}()"),)
-        dirt = replace(dirty.dirt, free=False)
-        return (replace(dirty, dirt=dirt),)
+            asked = dirty is not None and _JUDGES.match(last)
+            return (Unknown(f"{name}()", replace(dirty.dirt, kind="about") if asked else None),)
+        return (replace(dirty, dirt=replace(dirty.dirt, free=False, guess=dirty.dirt.guess or f"{name.lstrip('?.')}()")),)
 
     def _source(self: "Walker", name: str, args: list[Value], st: State) -> Optional[Value]:
         owner, _, last = name.rpartition(".")
@@ -524,11 +538,11 @@ class Calls:
             found = self._attribute_outside(Unknown(owner), last)
             return found if first_dirt([found]) is not None else None
         if name in lib.LOCAL_TEXTS:
-            return self.typed(self.outside("local", f"{last}()"))
+            return self.typed(self.outside("local", f"{last}()").at(f" (línea {self.line})" if last != "read" else ""))
         if name in lib.LOCAL_LISTS:
             return self.local_list(name)
         if name in lib.LOCAL_OBJECTS:
-            return (Hostile(self.outside("local", "argumentos del programa"), "map"),)
+            return (Hostile(self.outside("local", "args"), "map"),)
         if lib.MODEL_CALLS.search(name):
             return (Hostile(self.outside("model", name)),)
         if name in lib.GUESSABLE:
@@ -572,10 +586,11 @@ class Calls:
         elif last == "set_cookie":
             self._cookie(args, kwargs, st)
         self._look_for_loads(name, args, kwargs, st)
-        self._look_for_hashes(name, last, args, kwargs, st)
+        self._look_for_hashes(name, last, args, kwargs, node, st)
 
     def sink(self: "Walker", rule: str, where: tuple[Any, ...], args: list[Value], kwargs: Kwargs, st: State,
              plausible: Optional[Callable[[str], bool]] = None) -> None:
+        self.visit(rule)
         for spot in where:
             value = (args[spot] if spot < len(args) else ()) if isinstance(spot, int) else kwargs.get(spot, ())
             for alt in value:
@@ -589,6 +604,9 @@ class Calls:
                 text = shown.value.decode("latin-1") if isinstance(shown.value, bytes) else shown.value
                 if shown.dirt is not None and shown.dirt.kind == "outside" and (plausible is None or plausible(text)):
                     self.record(rule, text, shown.dirt)
+                elif shown.dirt is None and PLACE in text and rule in lib.UNTRACED and (
+                        rule != "FLOW-SQL" or lib.LOOKS_SQL.search(text)):
+                    self.record(lib.UNTRACED[rule], text.replace(PLACE, "…"), None)
 
     def _is_page(self, kwargs: Kwargs) -> bool:
         for name in ("mimetype", "content_type", "media_type"):
@@ -601,8 +619,8 @@ class Calls:
         value = args[0] if args else kwargs.get("args", ())
         shell = self.truth(kwargs["shell"], st) if "shell" in kwargs else False
         for alt in value:
-            if not isinstance(alt, Ref):
-                self.sink("FLOW-COMMAND", (0,), [(alt,)], {}, st)
+            if not isinstance(alt, Ref):        # un texto sin shell=True es el nombre de un programa, no un comando
+                self.sink("FLOW-PROGRAM" if shell is False else "FLOW-COMMAND", (0,), [(alt,)], {}, st)
                 continue
             items, _ = self.elements((alt,), st)
             if not items:
@@ -638,7 +656,8 @@ class Calls:
         elif name == "numpy.load" and self.truth(kwargs.get("allow_pickle", known(False)), st) is True:
             self.sink("FLOW-DESERIALIZE", (0, "file"), args, kwargs, st)
 
-    def _look_for_hashes(self: "Walker", name: str, last: str, args: list[Value], kwargs: Kwargs, st: State) -> None:
+    def _look_for_hashes(self: "Walker", name: str, last: str, args: list[Value], kwargs: Kwargs, node: ast.Call,
+                         st: State) -> None:
         used = kwargs.get("usedforsecurity")
         if used is not None and self.truth(used, st) is False:
             return
@@ -652,7 +671,16 @@ class Calls:
             return
         for weak in names:
             if weak.lower() in lib.WEAK_HASHES:
-                self.record("CALL-WEAK-HASH", weak.lower(), None)
+                rule = "CALL-WEAK-HASH-SECRET" if lib.SENSITIVE.search(self._hashed(node)) else "CALL-WEAK-HASH"
+                self.record(rule, weak.lower(), None)
+
+    def _hashed(self: "Walker", node: ast.Call) -> str:
+        """Los nombres que dicen qué se está resumiendo: la función, los argumentos y lo que se agrega con `update`."""
+        func = self.frame.func
+        inside = ast.walk(func.node) if func is not None else ()
+        more = [a for n in inside if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "update"
+                for a in n.args]
+        return " ".join([func.name if func is not None else "", *map(ast.unparse, [*node.args, *more])])
 
 
 def _is_file(path: str) -> bool:
@@ -804,7 +832,9 @@ def _any_all(stops_on: bool) -> Callable[..., Value]:
         truths = [self.truth(item, st) for item in items]
         if stops_on in truths:
             return known(stops_on)
-        return known(not stops_on) if exact and None not in truths else (Unknown("", first_dirt(items)),)
+        # Si ninguno de los que puede haber cumple, da igual cuántos sean.
+        return known(not stops_on, None if exact else first_dirt(items)) if None not in truths else (
+            Unknown("", first_dirt(items)),)
     return build
 
 

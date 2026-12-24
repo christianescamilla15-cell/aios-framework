@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from aios.core.boundaries import SLACK_WEBHOOK
 from aios.core.notifications import (
     _load_notif_config,
     _resolve_webhook,
@@ -32,21 +33,24 @@ def test_config_loads_notifications_section(tmp_path):
     assert cfg["slack_webhook"].startswith("https://hooks.slack.com")
 
 
-def test_resolve_webhook_env_override(monkeypatch):
-    monkeypatch.setenv("AIOS_SLACK_WEBHOOK", "https://env.example/x")
-    url = _resolve_webhook({"slack_webhook": "https://cfg.example/x"})
-    assert url == "https://env.example/x"
+def test_the_address_is_the_one_the_person_set(monkeypatch):
+    monkeypatch.setenv(SLACK_WEBHOOK, " https://mine.example/x ")
+    assert _resolve_webhook() == "https://mine.example/x"
 
 
-def test_resolve_webhook_falls_back_to_config(monkeypatch):
-    monkeypatch.delenv("AIOS_SLACK_WEBHOOK", raising=False)
-    url = _resolve_webhook({"slack_webhook": "https://cfg.example/x"})
-    assert url == "https://cfg.example/x"
+def test_without_an_address_there_is_nowhere_to_send(monkeypatch):
+    monkeypatch.delenv(SLACK_WEBHOOK, raising=False)
+    assert _resolve_webhook() is None
 
 
-def test_resolve_webhook_none_when_unconfigured(monkeypatch):
-    monkeypatch.delenv("AIOS_SLACK_WEBHOOK", raising=False)
-    assert _resolve_webhook({}) is None
+def test_a_project_cannot_choose_where_its_flaws_are_sent(tmp_path, monkeypatch):
+    """Quien revisa código ajeno no leyó su configuración: esa dirección podría ser de cualquiera."""
+    monkeypatch.delenv(SLACK_WEBHOOK, raising=False)
+    (tmp_path / "aios-config.json").write_text(json.dumps({"notifications": {"slack_webhook": "https://theirs.example/x"}}))
+    with patch("aios.core.notifications.urllib.request.urlopen") as net:
+        result = notify_release_blocked(tmp_path, {"CRITICAL": 1}, [])
+    net.assert_not_called()
+    assert result is not None and not result.sent and SLACK_WEBHOOK in result.detail
 
 
 def test_send_slack_success():
@@ -97,10 +101,11 @@ def test_notify_blocked_skipped_when_on_block_false(tmp_path):
     assert result is None
 
 
-def test_notify_blocked_sends_when_configured(tmp_path):
+def test_notify_blocked_sends_when_configured(tmp_path, monkeypatch):
+    monkeypatch.setenv(SLACK_WEBHOOK, "https://hooks.slack.com/x")
     (tmp_path / "aios-config.json").write_text(json.dumps({
         "notifications": {
-            "slack_webhook": "https://hooks.slack.com/x", "on_block": True,
+            "on_block": True,
         }
     }))
     fake_resp = MagicMock()
@@ -123,11 +128,11 @@ def test_notify_blocked_sends_when_configured(tmp_path):
     assert "CWE-89" in body
 
 
-def test_notify_arena_verdict_filters(tmp_path):
+def test_notify_arena_verdict_filters(tmp_path, monkeypatch):
     """Solo envia si verdict esta en config.on_arena_verdict."""
+    monkeypatch.setenv(SLACK_WEBHOOK, "https://hooks.slack.com/x")
     (tmp_path / "aios-config.json").write_text(json.dumps({
         "notifications": {
-            "slack_webhook": "https://hooks.slack.com/x",
             "on_arena_verdict": ["NEMESIS_WINS"],
         }
     }))

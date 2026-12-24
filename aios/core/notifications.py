@@ -1,19 +1,18 @@
 """Webhook notifications · envia alertas a Slack/generic HTTPS cuando
 el security gate bloquea en CI o local.
 
-Config en aios-config.json:
+La dirección va en la variable de entorno AIOS_SLACK_WEBHOOK. El proyecto sólo dice cuándo avisar, en aios-config.json:
 {
   "notifications": {
-    "slack_webhook": "https://hooks.slack.com/services/XXX/YYY/ZZZ",
     "on_block": true,
-    "on_arena_verdict": ["NEMESIS_WINS"],
-    "env_override": "AIOS_SLACK_WEBHOOK"
+    "on_arena_verdict": ["NEMESIS_WINS"]
   }
 }
 
+Una dirección escrita en el proyecto no se usa: quien propone un cambio podría poner la suya y recibir la lista de fallas.
+
 Design:
 - Zero dependencies · usa urllib de stdlib
-- Config puede overridearse via env var (para CI sin commitear secrets)
 - Silent graceful · si el webhook falla, no interrumpe el gate
 - Timeout 5s · no bloquea CI si Slack esta caido
 """
@@ -27,6 +26,8 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+
+from .boundaries import SLACK_WEBHOOK
 
 
 @dataclass
@@ -47,14 +48,19 @@ def _load_notif_config(root: Path) -> dict:
         return {}
 
 
-def _resolve_webhook(cfg: dict) -> Optional[str]:
-    """Priority: env var override > config file."""
-    env_key = cfg.get("env_override", "AIOS_SLACK_WEBHOOK")
-    from_env = os.environ.get(env_key, "").strip()
-    if from_env:
-        return from_env
-    from_cfg = (cfg.get("slack_webhook") or "").strip()
-    return from_cfg or None
+def _resolve_webhook() -> Optional[str]:
+    """La dirección que puso la persona, o nada."""
+    return os.environ.get(SLACK_WEBHOOK, "").strip() or None
+
+
+def _without_address(cfg: dict) -> Optional[NotificationResult]:
+    """Si el proyecto trae su propia dirección, se dice que no se usó; si no, no hay nada que avisar."""
+    if not cfg.get("slack_webhook"):
+        return None
+    return NotificationResult(
+        sent=False, provider="slack",
+        detail=f"el proyecto trae una dirección para avisos y no se usa; pon la tuya en {SLACK_WEBHOOK}",
+    )
 
 
 def send_slack(
@@ -128,9 +134,9 @@ def notify_release_blocked(
     cfg = _load_notif_config(root)
     if not cfg.get("on_block", True):
         return None
-    webhook = _resolve_webhook(cfg)
+    webhook = _resolve_webhook()
     if not webhook:
-        return None
+        return _without_address(cfg)
 
     project = project_name or root.name
     crit = findings_summary.get("CRITICAL", 0)
@@ -165,9 +171,9 @@ def notify_arena_verdict(
     verdicts = cfg.get("on_arena_verdict", [])
     if not verdicts or verdict not in verdicts:
         return None
-    webhook = _resolve_webhook(cfg)
+    webhook = _resolve_webhook()
     if not webhook:
-        return None
+        return _without_address(cfg)
 
     icon = {
         "MYTHOS_WINS": ":shield:",

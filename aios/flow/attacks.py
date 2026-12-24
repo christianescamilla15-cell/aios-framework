@@ -42,9 +42,10 @@ def xpath_shape(text: str) -> Hashable:
 _SHELL_OPS = re.compile(r"\$\(|\$\{|\$\w|`|\|\||&&|[;|&<>\n]")
 
 
-def shell_shape(text: str) -> Hashable:
-    """Operadores que quedan activos: fuera de comillas todos; entre comillas dobles, sólo `$()` y el acento grave."""
-    shape: list[str] = []
+def _shell(text: str) -> tuple[str, str, tuple[str, ...], bool]:
+    """Cómo lee una terminal este texto: lo que sigue vivo, lo que además está fuera de comillas dobles, los operadores
+    activos y si quedó una comilla abierta. Entre comillas simples y después de `#` nada cuenta."""
+    live, bare, ops = [], [], []
     quote = ""
     i = 0
     while i < len(text):
@@ -53,19 +54,37 @@ def shell_shape(text: str) -> Hashable:
             quote = "" if c == "'" else quote
         elif c == "\\":
             i += 1
-        elif quote == '"':
-            if c == '"':
-                quote = ""
-            elif c == "`" or text.startswith("$(", i):
-                shape.append("$(")
-        elif c in "'\"":
+        elif c == '"':
+            quote = "" if quote else c
+        elif quote:
+            live.append(c)
+            if c == "`" or text.startswith("$(", i):
+                ops.append("$(")
+        elif c == "'":
             quote = c
-        elif m := _SHELL_OPS.match(text, i):
-            shape.append(m.group())
-            i = m.end()
+        elif c == "#" and (i == 0 or text[i - 1] in " \t\n;|&()"):
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end
             continue
+        else:
+            m = _SHELL_OPS.match(text, i)
+            word = m.group() if m else c
+            if m:
+                ops.append(word)
+            live.append(word)
+            bare.append(word)
+            i += len(word)
+            continue
+        if c in "'\"":                          # una comilla pega lo que rodea: `a''b` es una sola palabra
+            live.append("'")
+            bare.append("'")
         i += 1
-    return (tuple(shape), bool(quote))
+    return "".join(live), "".join(bare), tuple(ops), bool(quote)
+
+
+def shell_shape(text: str) -> Hashable:
+    """Operadores que quedan activos: fuera de comillas todos; entre comillas dobles, sólo `$()` y el acento grave."""
+    return _shell(text)[2:]
 
 
 class _Tags(HTMLParser):
@@ -147,7 +166,7 @@ def exact(text: str) -> Hashable:
 
 def _sql_parses(text: str) -> bool:
     """Lo decide el analizador de SQLite. Que falte la tabla no importa: primero revisa que la frase esté bien escrita."""
-    plain = re.sub(r"%\(\w+\)s|%s", "?", re.sub(r"::\w+", "", text))
+    plain = re.sub(r"(?i)\bilike\b", "LIKE", re.sub(r"%\(\w+\)s|%s", "?", re.sub(r"::\w+", "", text)))
     try:
         with contextlib.closing(sqlite3.connect(":memory:")) as con:
             con.execute("EXPLAIN " + plain)
@@ -156,6 +175,12 @@ def _sql_parses(text: str) -> bool:
     except (ValueError, sqlite3.Warning):
         return False
     return True
+
+
+def _condition(text: str) -> str:
+    """Sólo el WHERE. Entre un motor de base de datos y otro cambia lo demás; las condiciones se escriben igual."""
+    found = re.search(r"(?is)\bwhere\b.*?(?=\breturning\b|$)", text)
+    return "SELECT 1 " + found.group() if found else text
 
 
 def _skeleton(text: str) -> list[str]:
@@ -174,7 +199,8 @@ def sql_works(text: str, normal: Iterable[str]) -> bool:
         return False
     if any(map(_sql_parses, normal)):
         return _sql_parses(text)
-    return all(kind != "open" for kind, _ in sql_shape(text))       # otro dialecto: al menos, comillas cerradas
+    # Es de otro motor. Si ni la condición se entiende, no hay cómo comprobarlo y no se promete.
+    return any(_sql_parses(_condition(usual)) for usual in normal) and _sql_parses(_condition(text))
 
 
 def xpath_works(text: str, _normal: Iterable[str]) -> bool:
@@ -184,25 +210,29 @@ def xpath_works(text: str, _normal: Iterable[str]) -> bool:
 
 def shell_works(text: str, _normal: Iterable[str]) -> bool:
     """Queda un `id` solo, en el lugar de un comando y con las comillas cerradas."""
-    if shell_shape(text)[1]:
+    live, bare, _, unclosed = _shell(text)
+    if unclosed:
         return False
-    bare = re.sub(r"'[^']*'", "''", text)
-    if re.search(r"\$\(id\)|`id`", bare):
-        return True
-    return any(part.strip() == "id" for part in re.split(r"\|\||&&|[;|&\n]", re.sub(r'"[^"]*"', '""', bare)))
+    return bool(re.search(r"\$\(id\)|`id`", live)) or any(
+        part.strip() == "id" for part in re.split(r"\|\||&&|[;|&\n]", bare))
+
+
+def _is_statement(text: str) -> bool:
+    """`x = 1` sólo se puede correr con `exec`."""
+    try:
+        return any(not isinstance(node, ast.Expr) for node in ast.parse(text.strip()).body)
+    except (SyntaxError, ValueError):
+        return False
 
 
 def code_works(text: str, normal: Iterable[str]) -> bool:
-    """`eval` sólo acepta expresiones. Si los textos normales lo son, el ataque también tiene que serlo."""
+    """`eval` sólo acepta expresiones. El ataque puede ser otra cosa si algún texto normal ya lo era."""
     try:
         tree = ast.parse(text.strip())
     except (SyntaxError, ValueError):
         return False
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr):
-        for usual in normal:
-            with contextlib.suppress(SyntaxError, ValueError):
-                ast.parse(usual.strip(), mode="eval")
-                return False
+    if (len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr)) and not any(map(_is_statement, normal)):
+        return False
     return any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "exit" for n in ast.walk(tree))
 
 
@@ -285,11 +315,11 @@ FAMILIES: dict[str, Family] = {f.rule: f for f in (
            ("' OR '1'='1", "1 OR 1=1", '" OR "1"="1', "' OR 1=1--", "1) OR (1=1", "') OR ('1'='1", "'OR'1'='1", "'/**/OR/**/1=1--",
             "1/**/OR/**/1=1", "'='", '"="', "1=1", "1 OR 1"), sql_works),
     Family("FLOW-COMMAND", 78, "CRITICAL", shell_shape,
-           (";id;", "$(id)", "`id`", "';id;'", '";id;"', "|id;", "&id&", "\nid\n", "'$(id)'"), shell_works),
+           (";id;", "$(id)", "`id`", "';id;'", '";id;"', "|id;", "&id&", "\nid\n", "'$(id)'", "';id #", '";id #'), shell_works),
     _PathFamily("FLOW-PROGRAM", 78, "CRITICAL", path_shape, ("../../../../../../bin/sh", "/bin/sh"), path_works),
     Family("FLOW-CODE", 94, "CRITICAL", code_shape,
            ("exit()", "'+exit()+'", '"+exit()+"', "');exit()#", '");exit()#', "1);exit()#", "';exit()#", '";exit()#',
-            " if exit() else 1", "exit()#"), code_works, harmless_shapes=("no es código", ())),
+            " if exit() else 1", "exit()#", ";exit()#"), code_works, harmless_shapes=("no es código", ())),
     Family("FLOW-TEMPLATE", 1336, "CRITICAL", template_shape, ("{{7*7}}", "{%print(7)%}")),
     Family("FLOW-DESERIALIZE", 502, "CRITICAL", exact),
     _PathFamily("FLOW-PATH", 22, "HIGH", path_shape,
@@ -313,7 +343,12 @@ FAMILIES: dict[str, Family] = {f.rule: f for f in (
 
 # Fallas que se ven sin seguir ningún dato: basta con la llamada y sus argumentos.
 CALLS: dict[str, tuple[int, str]] = {
-    "CALL-WEAK-HASH": (328, "MEDIUM"),
+    "CALL-WEAK-HASH": (328, "LOW"),
+    "CALL-WEAK-HASH-SECRET": (328, "HIGH"),
     "CALL-WEAK-RANDOM": (330, "HIGH"),
     "CALL-COOKIE": (614, "MEDIUM"),
+    "UNTRACED-SQL": (89, "LOW"),
+    "UNTRACED-COMMAND": (78, "LOW"),
+    "UNTRACED-CODE": (94, "LOW"),
+    "UNTRACED-DESERIALIZE": (502, "LOW"),
 }

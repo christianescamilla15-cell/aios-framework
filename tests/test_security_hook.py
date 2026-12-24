@@ -21,7 +21,7 @@ def test_security_hook_script_has_expected_commands():
     # v2 · hook invoca security-scan-staged con stdin · mas rapido que
     # el scan completo previo.
     assert "aios security-scan-staged" in script
-    assert "git diff --cached --name-only" in script
+    assert "--staged" in script  # lo que está en git add, y no lo que haya en el disco
     assert "--no-verify" in script
     assert "CRITICAL" in script
 

@@ -1,27 +1,17 @@
-"""AIOS MCP server · expone Mythos/Nemesis/Arena como tools MCP para
-consumir desde Claude Code u otros clientes MCP-compatibles.
+"""Servidor MCP: las revisiones de este proyecto como herramientas para un agente (Claude Code u otro cliente).
 
-Launch:
-    aios-mcp              # stdio transport · default · para Claude Code
-    aios-mcp --http 8765  # opcional · HTTP transport para testing
+    aios-mcp              # por entrada y salida estándar, lo normal
+    aios-mcp --http 8765  # por HTTP, sólo en esta máquina
 
-Config en Claude Code (~/.claude.json o user settings):
-    {
-      "mcpServers": {
-        "aios": { "command": "aios-mcp", "args": [] }
-      }
-    }
+En Claude Code (~/.claude.json):
 
-Tools expuestos:
-- `security_scan(project_path)` · corre el embedded scanner (34
-  detectores · 5 lenguajes) y retorna findings dict.
-- `release_gate_check(project_path)` · corre aios release completo.
-- `arena_run(target, max_rounds, target_url?)` · invoca arena CLI
-  via subprocess · retorna verdict.
-- `arena_list_targets()` · lista TUTs.
-- `engagement_scaffold(app_id, quarter?)` · invoca scaffold.py.
-- `engagement_list()` · lista el catálogo de apps del scaffolder.
-- `aggregate_report(project_path)` · retorna markdown consolidado.
+    {"mcpServers": {"aios": {"command": "aios-mcp", "args": [], "env": {"AIOS_MCP_ROOTS": "/ruta/a/mis/proyectos"}}}}
+
+Un agente hace lo que le diga el texto que acaba de leer, así que aquí sólo alcanza lo que nombró la persona:
+
+    AIOS_MCP_ROOTS          carpetas que puede revisar (sin ella, sólo la carpeta donde arrancó el servidor)
+    AIOS_ARENA_HOSTS        servidores que puede atacar la arena, además de esta máquina
+    AIOS_ENGAGEMENT_SCRIPT  el generador de expedientes; nunca se corre el que diga el proyecto revisado
 """
 
 from __future__ import annotations
@@ -29,8 +19,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
-import sys
 import time
 from datetime import datetime, timezone
 from functools import wraps
@@ -41,13 +29,16 @@ from mcp.server.fastmcp import FastMCP
 
 from .core.arena_runner import list_targets as _arena_list_targets
 from .core.arena_runner import run_arena as _run_arena
+from .core.boundaries import NotAllowed, agent_folder, agent_name, agent_script, agent_url
 from .core.engagement_scaffold import run_scaffold as _run_scaffold
 from .core.release_gate import check_release_readiness
 from .core.report_aggregator import build_report
-from .core.security_gate import scan_directory, run_security_gate
+from .core.security_gate import as_dict, review
+from .core.suppressions import open_findings
 
 
 app = FastMCP("aios")
+_SHOWN = 20  # hallazgos que se mandan completos; de los demás va la cuenta
 
 
 def _kcb_emit(
@@ -85,7 +76,9 @@ def _kcb_emit(
 def instrument_tool(func: Callable) -> Callable:
     """Decorator · emit mcp_tool_call start/end events to the kcb bridge.
     Args are sanitized to str and truncated to 200 chars. No-op when
-    KCB_SESSION_ID is unset. Errors never leak from instrumentation."""
+    KCB_SESSION_ID is unset. Errors never leak from instrumentation.
+
+    Lo que la persona no autorizó vuelve como {"error": ...}, con la forma de autorizarlo."""
     @wraps(func)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         tool_name = func.__name__
@@ -104,6 +97,9 @@ def instrument_tool(func: Callable) -> Callable:
         error_msg: Optional[str] = None
         try:
             return func(*args, **kwargs)
+        except NotAllowed as refusal:
+            error_msg = str(refusal)[:300]
+            return {"error": str(refusal)}
         except Exception as exc:
             error_msg = f"{type(exc).__name__}: {exc}"[:300]
             raise
@@ -124,30 +120,27 @@ def instrument_tool(func: Callable) -> Callable:
 @app.tool()
 @instrument_tool
 def security_scan(project_path: str) -> dict:
-    """Corre el embedded security scanner (34 detectores · 9 CWEs) sobre
-    un path local y retorna resumen con summary + top findings."""
-    root = Path(project_path).expanduser().resolve()
-    if not root.exists():
-        return {"error": f"path no existe: {root}"}
-    findings = scan_directory(root)
+    """Busca fallas de seguridad en una carpeta. En Python sigue los datos que llegan de fuera y prueba un ataque contra
+    cada destino: cada hallazgo trae por dónde entra, con qué texto se probó, qué quedó y cómo se arregla. En los demás
+    lenguajes reconoce formas peligrosas. `not_reviewed` dice qué no se pudo revisar: si no está vacío, cero hallazgos no
+    quiere decir cero fallas."""
+    root = agent_folder(project_path)
+    result = review(root)
+    found, waived = open_findings(result.findings, root)
     by_sev: dict[str, int] = {}
-    for f in findings:
+    for f in found:
         by_sev[f.severity] = by_sev.get(f.severity, 0) + 1
-    top = [
-        {
-            "cwe": f.cwe, "severity": f.severity, "rule_id": f.rule_id,
-            "file": f.file, "line": f.line,
-        }
-        for f in sorted(
-            findings,
-            key=lambda x: (x.severity != "CRITICAL", x.severity != "HIGH"),
-        )[:10]
-    ]
     return {
         "path": str(root),
-        "total_findings": len(findings),
+        "files": result.files,
+        "total_findings": len(found),
         "by_severity": by_sev,
-        "top_findings": top,
+        "top_findings": [as_dict(f) for f in found[:_SHOWN]],
+        "resisted": result.resisted,
+        "suppressed": waived,
+        "not_reviewed": result.gaps,
+        "skipped": result.skipped,
+        "notes": result.notes,
     }
 
 
@@ -156,9 +149,7 @@ def security_scan(project_path: str) -> dict:
 def release_gate_check(project_path: str) -> dict:
     """Ejecuta el release gate completo (7 checks · incluye security
     static scan). Util para queries tipo 'puedo desplegar?'."""
-    root = Path(project_path).expanduser().resolve()
-    if not root.exists():
-        return {"error": f"path no existe: {root}"}
+    root = agent_folder(project_path)
     try:
         return check_release_readiness(root)
     except Exception as exc:  # noqa: BLE001
@@ -184,12 +175,13 @@ def arena_run(
 ) -> dict:
     """Ejecuta Arena self-play (Mythos vs Nemesis) contra un TUT.
     Retorna verdict + metadata + path al timeline. Si target_url
-    esta seteado, activa NucleiExploitRunner contra HTTP vivo."""
+    esta seteado, activa NucleiExploitRunner contra HTTP vivo: sólo en
+    esta máquina o en los servidores de AIOS_ARENA_HOSTS."""
     result = _run_arena(
-        target=target,
-        target_url=target_url,
-        max_rounds=max_rounds,
-        timeout_seconds=timeout_seconds,
+        target=agent_name(target, "target"),
+        target_url=agent_url(target_url) if target_url else None,
+        max_rounds=min(max(max_rounds, 1), 50),
+        timeout_seconds=min(max(timeout_seconds, 1), 3600),
     )
     return {
         "ok": result.ok,
@@ -208,9 +200,8 @@ def arena_run(
 @instrument_tool
 def engagement_list(project_root: str = ".") -> dict:
     """Lista el catalogo de apps para Nemesis engagement scaffolds.
-    Requiere `engagement.scaffold_script` en aios-config.json."""
-    root = Path(project_root).expanduser().resolve()
-    result = _run_scaffold(root, ["--list"], timeout=30)
+    Corre el script que la persona puso en AIOS_ENGAGEMENT_SCRIPT."""
+    result = _run_scaffold(agent_folder(project_root), ["--list"], timeout=30, script=agent_script())
     return {
         "ok": result.ok,
         "stdout": result.stdout,
@@ -230,15 +221,15 @@ def engagement_scaffold(
 ) -> dict:
     """Genera el paquete de engagement (roe.yaml + BRIEFING + PREFLIGHT
     + RUNBOOK) para una app del catalogo. Default FROZEN."""
-    root = Path(project_root).expanduser().resolve()
-    args = ["--app", app_id]
+    root = agent_folder(project_root)
+    args = ["--app", agent_name(app_id, "app_id")]
     if quarter:
-        args.extend(["--quarter", quarter])
+        args.extend(["--quarter", agent_name(quarter, "quarter")])
     if force:
         args.append("--force")
     if dry_run:
         args.append("--dry-run")
-    result = _run_scaffold(root, args, timeout=60)
+    result = _run_scaffold(root, args, timeout=60, script=agent_script())
     return {
         "ok": result.ok,
         "stdout": result.stdout,
@@ -252,9 +243,7 @@ def engagement_scaffold(
 def aggregate_report(project_path: str) -> dict:
     """Genera el reporte consolidado (release + arena + SARIF +
     engagements) como markdown · no escribe a disco, retorna string."""
-    root = Path(project_path).expanduser().resolve()
-    if not root.exists():
-        return {"error": f"path no existe: {root}"}
+    root = agent_folder(project_path)
     report = build_report(root)
     return {
         "generated_at": report.generated_at,
@@ -274,7 +263,7 @@ def forbidden_literals_suggest(project_path: str = ".") -> dict:
     el count actual. Retorna categorias de ejemplo con placeholders
     (patrones genericos · no valores sensibles) y un JSON template
     listo para copy-paste al config."""
-    root = Path(project_path).expanduser().resolve()
+    root = agent_folder(project_path)
     cfg_file = root / "aios-config.json"
     current_count = 0
     current_enabled = False

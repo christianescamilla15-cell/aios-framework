@@ -13,6 +13,7 @@ from typing import Any, Iterable, Optional
 
 MAX_ALTERNATIVES = 6
 MAX_TRAIL = 24
+MAX_KEY = 60
 PLACE = "zq"                                    # texto de relleno para lo que no se conoce y no viene de fuera
 
 
@@ -32,11 +33,28 @@ class Opaque(Exception):
 class Dirt:
     """De dónde salió un dato que no controla el programa, y por qué líneas pasó."""
 
-    kind: str                                   # "outside": lo escribió alguien más · "guessable": azar predecible
+    # "outside": lo escribió alguien más · "given": también, pero no es la entrada que se está atacando ·
+    # "about": no lo trae, pero depende de él, como lo que responde `es_valido(dato)` · "guessable": azar predecible
+    kind: str
     origin: str                                 # "web" · "model" · "local" · "random"
     label: str                                  # request.args · input() · argumento de una herramienta
     trail: tuple[tuple[str, int], ...] = ()
     free: bool = True                           # quien ataca elige el texto completo, no sólo una parte
+    key: str = ""                               # cuál de todas: `["folio"]`, `.nombre`
+    guess: str = ""                             # función desconocida por la que pasó: se supone que no lo cambió
+
+    @property
+    def input(self) -> str:
+        """La entrada como se lee en el código: `request.args["folio"]`."""
+        return self.label + self.key
+
+    @property
+    def sent(self) -> bool:
+        """Lo trae una entrada, la que se ataca u otra."""
+        return self.kind in ("outside", "given")
+
+    def at(self, key: str) -> Dirt:
+        return self if not self.sent or len(self.key) > MAX_KEY else replace(self, key=self.key + key)
 
     def through(self, file: str, line: int) -> Dirt:
         if self.trail and self.trail[-1] == (file, line) or len(self.trail) >= MAX_TRAIL:
@@ -164,6 +182,7 @@ Alternative = Known | Unknown | Hostile | Ref | Bound | Func | Class | Any
 Value = tuple[Alternative, ...]
 
 NOTHING: Value = (Unknown(),)
+NUMBER: Value = (Unknown("#"),)                 # no se sabe cuánto vale, pero es un número: no puede traer texto
 NONE: Value = (Known(None),)
 
 
@@ -181,6 +200,13 @@ def known(value: Any, dirt: Optional[Dirt] = None) -> Value:
     return (Known(value, dirt),)
 
 
+def slot(key: Any) -> str:
+    """Cómo se nombra una entrada dentro de otra: `["folio"]`, `[1]`, o `[]` si no se sabe cuál."""
+    if not isinstance(key, Known) or not isinstance(key.value, (str, int)):
+        return "[]"
+    return f'["{key.value}"]' if isinstance(key.value, str) else f"[{key.value}]"
+
+
 def hashable(value: Any) -> bool:
     try:
         hash(value)
@@ -194,9 +220,13 @@ def dirt_of(alt: Alternative) -> Optional[Dirt]:
 
 
 def first_dirt(values: Iterable[Value]) -> Optional[Dirt]:
-    """La primera marca de «vino de afuera» entre varios valores; si no hay, la del azar predecible."""
-    found = [d for v in values for alt in v if (d := dirt_of(alt)) is not None]
-    return next((d for d in found if d.kind == "outside"), found[0] if found else None)
+    """La marca que se queda cuando se juntan varios valores."""
+    return strongest(d for v in values for alt in v if (d := dirt_of(alt)) is not None)
+
+
+def strongest(dirts: Iterable[Dirt]) -> Optional[Dirt]:
+    """La de la entrada que se ataca, si está; si no, la de otra entrada; al final, la del azar predecible."""
+    return min(dirts, key=lambda d: ("outside", "given", "about", "guessable").index(d.kind), default=None)
 
 
 def alike(alt: Alternative) -> Any:
@@ -205,7 +235,7 @@ def alike(alt: Alternative) -> Any:
         d = alt.dirt
         if not hashable(alt.value):
             return ("known", id(alt.value))
-        return ("known", type(alt.value), alt.value, d and (d.kind, d.label, d.free))
+        return ("known", type(alt.value), alt.value, d and (d.kind, d.label, d.free, d.guess))
     if isinstance(alt, (Unknown, Hostile)):
         d = alt.dirt
         return (type(alt), getattr(alt, "name", ""), getattr(alt, "kind", ""), d and (d.kind, d.label))

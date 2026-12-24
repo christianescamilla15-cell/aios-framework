@@ -111,6 +111,10 @@ class Names:
                     self.live.add(name)
                     pending += self.users.get(name, ())
 
+    def pastes(self, node: ast.AST) -> bool:
+        """Tiene una consulta, un comando o algo que no debería armarse pegando texto."""
+        return not self.uses.get(id(node), set()).isdisjoint(lib.PASTES)
+
     def matter(self, node: ast.AST) -> bool:
         words = self.uses.get(id(node))
         return words is None or not words.isdisjoint(self.live) or not words.isdisjoint(CALLED)

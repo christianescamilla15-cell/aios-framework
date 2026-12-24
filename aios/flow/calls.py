@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from . import library as lib
 from .samples import example
-from .values import (NONE, NOTHING, NUMBER, PLACE, Bound, Class, DictCell, Dirt, Func, Hostile, Known, ListCell, Module,
+from .values import (CONDITION, NONE, NOTHING, NUMBER, PLACE, Bound, Class, DictCell, Dirt, Func, Hostile, Known, ListCell, Module,
                      ObjCell, Ref, State, Stop, Unknown, Value, alike, dirt_of, first_dirt, hashable, join, join_states,
                      known, slot, strongest)
 
@@ -230,6 +230,8 @@ class Calls:
             return join(*(self._join_text(owner, (alt,), st) for alt in args[0]))
         if attr in ("format", "format_map"):
             return self._format_text(owner, args, kwargs, st)
+        if attr in lib.SAME_SQL:
+            return (owner,)
         if attr not in lib.TEXT_METHODS and attr not in lib.BYTES_METHODS:
             return self.external(Unknown(f"?.{attr}"), args, kwargs, node, st)      # no era texto, era un objeto
         if attr in lib.WIDE and any(isinstance(a, Known) and isinstance(a.value, int) and a.value > 1000
@@ -464,6 +466,8 @@ class Calls:
         self._look_for_sinks(name, args, kwargs, node, st)
         self.maybe(st)
         last = name.rsplit(".", 1)[-1]
+        if name in lib.SQL_PIECES and args:
+            return self._sql_piece(args[0], st)
         if name.startswith("str.") and args:    # `str.isalnum` usado como función
             return self.method(args[0], last, args[1:], kwargs, node, st)
         source = self._source(name, args, st)
@@ -525,12 +529,25 @@ class Calls:
         last = name.rsplit(".", 1)[-1]
         if name in lib.SINKS and lib.SINKS[name][0] in ("FLOW-XSS", "FLOW-REDIRECT"):
             return (Unknown(f"{name}()"),)      # una respuesta: lo que traía ya se juzgó al armarla
+        if name.startswith("sqlalchemy.") and last != "from_statement":
+            return (Unknown(f"{name}()"),)      # los valores van aparte; lo que se pega ya se juzgó
         dirty = next((a for v in (*args, *kwargs.values()) for a in v
-                      if (d := dirt_of(a)) is not None and d.kind == "outside"), None)
+                      if (d := dirt_of(a)) is not None and d.kind == "outside" and _carries_text(a)), None)
+        if last in lib.COLUMN_TESTS:
+            return (Unknown(CONDITION, dirty.dirt if dirty is not None else None),)
         if dirty is None or _LOOKUPS.match(last):
             asked = dirty is not None and _JUDGES.match(last)
             return (Unknown(f"{name}()", replace(dirty.dirt, kind="about") if asked else None),)
         return (replace(dirty, dirt=replace(dirty.dirt, free=False, guess=dirty.dirt.guess or f"{name.lstrip('?.')}()")),)
+
+    def _sql_piece(self: "Walker", value: Value, st: State) -> Value:
+        """`text(…)`: una consulta completa se juzga al ejecutarla. Un pedazo, aquí, porque luego se pierde dentro de otra."""
+        whole = tuple(a for a in value if not isinstance(a, Known) or not isinstance(a.value, str)
+                      or lib.SQL_STATEMENT.match(a.value))
+        pieces = tuple(a for a in value if a not in whole)
+        if pieces:
+            self.sink("FLOW-SQL", (0,), [pieces], {}, st)
+        return join(whole, NOTHING if pieces else None)
 
     def _source(self: "Walker", name: str, args: list[Value], st: State) -> Optional[Value]:
         owner, _, last = name.rpartition(".")
@@ -583,6 +600,8 @@ class Calls:
             if any(isinstance(a, Ref) and isinstance(c := self.cell(a, st), ObjCell) and c.get("external")
                    for v in (*args[1:], *kwargs.values()) for a in v):
                 self.sink("FLOW-XXE", (0,), args, kwargs, st)
+        elif name.startswith("sqlalchemy.") and last in lib.SQL_PIECE_METHODS:
+            self.sink("FLOW-SQL", (0, 1), args, kwargs, st)
         elif last == "set_cookie":
             self._cookie(args, kwargs, st)
         self._look_for_loads(name, args, kwargs, st)
@@ -671,7 +690,7 @@ class Calls:
             return
         for weak in names:
             if weak.lower() in lib.WEAK_HASHES:
-                rule = "CALL-WEAK-HASH-SECRET" if lib.SENSITIVE.search(self._hashed(node)) else "CALL-WEAK-HASH"
+                rule = "CALL-WEAK-HASH-SECRET" if lib.PASSWORD.search(self._hashed(node)) else "CALL-WEAK-HASH"
                 self.record(rule, weak.lower(), None)
 
     def _hashed(self: "Walker", node: ast.Call) -> str:
@@ -693,6 +712,13 @@ def _plausible(rule: str, method: str, receiver: str, text: str) -> bool:
     if rule == "FLOW-LDAP":
         return bool(lib.LOOKS_LDAP.search(text))
     return method not in ("find", "findall", "iterfind", "findtext") or bool(lib.LOOKS_XML.search(receiver))
+
+
+def _carries_text(alt: Any) -> bool:
+    """Un sí, un número o el resultado de comparar no llevan el texto de quien ataca, aunque dependan de él."""
+    if isinstance(alt, Unknown):
+        return alt.name != CONDITION
+    return not isinstance(alt, Known) or not isinstance(alt.value, (bool, int, float))
 
 
 def _closed_type(annotation: Optional[ast.expr]) -> bool:

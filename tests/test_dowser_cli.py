@@ -95,6 +95,15 @@ def test_the_result_github_reads(project, capsys):
     assert {r["ruleId"] for r in run["results"]} == {r["id"] for r in run["tool"]["driver"]["rules"]}
 
 
+def test_what_python_says_about_the_program_does_not_get_in_the_way(project):
+    """En otro proceso, porque pytest se queda con los avisos de Python."""
+    (project / "app.py").write_text(
+        'from flask import request\nPATTERN = "\\d+"\n\n@app.get("/x")\ndef x():\n'
+        '    return str(eval("1" + request.args["q"].replace("(", "\\\\(")))\n')
+    run = subprocess.run([sys.executable, "-m", "aios.cli.dowser"], capture_output=True, text=True, timeout=60)
+    assert "FLOW-" in run.stdout and run.stderr == ""
+
+
 def test_an_exception_someone_approved_is_said_out_loud(project, capsys):
     (project / "app.py").write_text(PICKLE)
     found = next(f for f in review(project).findings if f.rule_id == "FLOW-DESERIALIZE")

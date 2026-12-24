@@ -37,6 +37,9 @@ REQUEST_JSON = {"json", "get_json", "data", "body_arguments"}
 REQUEST_TEXTS = {"full_path", "url", "base_url", "referrer", "user_agent", "host", "host_url", "text", "content_type",
                  "rel_url", "raw_path", "build_absolute_uri", "get_full_path", "get_argument", "get_query_argument",
                  "get_body_argument", "get_cookie", "get_header", "remote_user", "form_value"}
+# Volver a la página de donde vino, o a la misma, no lleva a nadie a un sitio que no conociera.
+SAME_PAGE = re.compile(r"(?i)^request\.(path|full_path|url|base_url|referrer|get_full_path\(\)|build_absolute_uri\(\)|"
+                       r"(headers|META)\[\"(http_)?referer\"\])$")
 REQUEST_BYTES = {"query_string", "get_data", "body", "read", "raw_body"}
 
 LOCAL_TEXTS = {"input", "raw_input", "sys.stdin.read", "sys.stdin.readline", "getpass.getpass", "click.prompt"}
@@ -142,6 +145,8 @@ PATH_READS = {"open", "read_text", "read_bytes", "write_text", "write_bytes", "e
               "glob", "rglob", "unlink", "rmdir", "mkdir", "stat", "touch", "rename", "replace"}
 
 SESSIONS = {"flask.session", "web.request.session", "flask.request.session"}
+# Sólo una contraseña se adivina probando: la elige una persona. Una llave larga al azar, no, ni con sha1.
+PASSWORD = re.compile(r"(?i)passw|pwd|passphrase|contrase|clave(?!s)|\bpin\b")
 SENSITIVE = re.compile(r"(?i)token|passw|secret|session|cookie|nonce|\botp|csrf|api_?key|remember|reset_?code|salt|"
                        r"\bpin\b|captcha|verification")
 
@@ -242,8 +247,18 @@ PURE: dict[str, Callable[..., Any]] = {
     "enumerate": lambda it, start=0: list(enumerate(it, start)), "zip": lambda *a: list(zip(*a)),
     "reversed": lambda it: list(reversed(it)), "bytearray": bytes,
 }
-IDENTITY = {"sqlalchemy.text", "sqlalchemy.sql.text", "sqlalchemy.sql.expression.text", "copy.copy", "copy.deepcopy", "iter",
-            "django.utils.encoding.force_str", "django.utils.encoding.smart_str", "typing.cast", "str.strip"}
+IDENTITY = {"copy.copy", "copy.deepcopy", "iter", "django.utils.encoding.force_str", "django.utils.encoding.smart_str",
+            "typing.cast", "str.strip"}
+# SQLAlchemy arma la consulta y manda los valores aparte. Sólo aquí pega el texto tal como llega.
+SQL_PIECES = {f"sqlalchemy{part}.{name}" for part in ("", ".sql", ".sql.expression") for name in ("text", "literal_column")}
+SQL_PIECE_METHODS = {"prefix_with", "suffix_with", "with_hint", "with_statement_hint", "op", "bool_op"}
+SAME_SQL = {"bindparams", "columns", "execution_options"}       # `text(…).bindparams(…)` sigue siendo esa consulta
+SQL_STATEMENT = re.compile(r"(?i)\s*\(*\s*(select|insert|update|delete|with|create|drop|alter|merge|replace|truncate|call|exec|"
+                           r"pragma|values|begin|set|show|explain)\b")
+# Preguntarle algo a una columna da una condición con el valor aparte, venga el modelo de donde venga.
+COLUMN_TESTS = {"like", "ilike", "not_like", "notlike", "not_ilike", "notilike", "in_", "not_in", "notin_", "contains",
+                "icontains", "startswith", "istartswith", "endswith", "iendswith", "between", "is_distinct_from",
+                "is_not_distinct_from", "regexp_match", "any_", "is_", "is_not", "isnot"}
 # Quien ataca puede escribir justo lo que, al decodificarse, da el texto que quiere.
 DECODERS = {"base64.b64decode", "base64.urlsafe_b64decode", "base64.b32decode", "base64.b16decode",
             "base64.standard_b64decode", "binascii.unhexlify", "bytes.fromhex", "urllib.parse.unquote",

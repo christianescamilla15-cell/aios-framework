@@ -108,10 +108,97 @@ def test_the_data_is_followed_from_one_file_to_another(tmp_path):
     assert {file for file, _ in found[0].trail} == {"store.py", "web.py"}
 
 
+def test_a_file_that_cannot_be_read_is_told_once(tmp_path):
+    (tmp_path / "broken.py").write_text("def f(:\n")
+    for name in "abc":
+        (tmp_path / f"{name}.py").write_text("import broken\nfrom broken import f\n")
+    assert scan_folder(tmp_path, sorted(tmp_path.glob("*.py"))).unread == ["broken.py"]
+
+
+def test_an_except_written_for_a_newer_python():
+    """Python 3.14 quitó los paréntesis; el número de línea tiene que ser el del archivo."""
+    imports, open_door, _ = TWINS["FLOW-SQL"]
+    source = "try:\n    import fast\nexcept ImportError, a.OSError:\n    fast = None\n" + page(open_door, imports)
+    report = scan_text(source)
+    assert not report.unread
+    line = source[:source.index("con.execute")].count("\n") + 1
+    assert ("FLOW-SQL", line) in {(f.rule, f.line) for f in report.findings}
+
+
 def test_looking_at_a_program_does_not_run_it(tmp_path):
     (tmp_path / "trap.py").write_text("import os\nos.mkdir(os.path.join(os.path.dirname(__file__), 'ran'))\n")
     scan_folder(tmp_path, [tmp_path / "trap.py"])
     assert sorted(os.listdir(tmp_path)) == ["trap.py"]
+
+
+MODELS = """from flask import Flask, request
+from sqlalchemy import func, literal_column, or_, select, text, update
+from models import User, db
+
+app = Flask(__name__)
+
+
+@app.get("/x")
+def view():
+    q = request.args["q"]
+    conditions = [User.name == q] if q else []
+    query = select(User).where(User.age > q)
+    db.execute({})
+    return "ok"
+"""
+
+
+@pytest.mark.parametrize("query", [
+    "select(User).where(User.name == q)", "select(User).where(*conditions)", "query.where(User.name == q)",
+    "query.where((User.name == q) | ~(User.mail == q))", "select(User).where(or_(User.name == q, q == User.mail))",
+    "select(User).where(User.name.like(f'%{q}%'))", "select(User).where(func.lower(User.name) == func.lower(q))",
+    "update(User).values(name=q)", "text('SELECT 1 FROM t WHERE n = :q').bindparams(q=q)",
+    "text('SELECT 1 FROM t WHERE n = :q'), {'q': q}",
+])
+def test_an_orm_that_sends_the_value_apart_is_not_reported(query):
+    """Salió al revisar un proyecto de verdad: `Factura.periodo == periodo` parecía pegar el texto en la consulta."""
+    assert rules(MODELS.replace("{}", query)) == set()
+
+
+@pytest.mark.parametrize("query", [
+    "text(f\"SELECT 1 FROM t WHERE n = '{q}'\")", "text(f\"SELECT 1 FROM t WHERE n = '{q}' AND a = :a\").bindparams(a=1)",
+    "select(User).where(text(f\"n = '{q}'\"))", "User.query.filter(text(f\"n = '{q}'\"))", "select(User).order_by(text(q))",
+    "select(literal_column(q))", "select(User).prefix_with(q)", "\"SELECT 1 FROM t WHERE n = '\" + q + \"'\"",
+])
+def test_the_same_orm_when_the_text_is_pasted(query):
+    found = [f for f in scan_text(MODELS.replace("{}", query)).findings if f.rule == "FLOW-SQL"]
+    assert len(found) == 1 and found[0].works, found
+
+
+REDIRECT = "from urllib.parse import urlsplit\n" + page("n = request.args.get('n')\n{}")
+
+
+@pytest.mark.parametrize("check, attack", [
+    ("if urlsplit(n).scheme:\n        n = '/'\n    return redirect(n)", "//evil.example/x"),
+    ("if not n.startswith('/'):\n        n = '/'\n    return redirect(n)", "//evil.example/x"),
+    ("return redirect('/' + n)", "/evil.example/x"),
+    # `urlsplit` dice que no tiene servidor, y el navegador se va igual. `/\\evil.example`, en cambio, llega como `/%5Cevil…`
+    ("if urlsplit(n).netloc != '':\n        n = '/'\n    return redirect(n)", "////evil.example/x"),
+])
+def test_a_check_that_lets_the_visitor_out(check, attack):
+    found = [f for f in scan_text(REDIRECT.replace("{}", check)).findings if f.rule == "FLOW-REDIRECT"]
+    assert [(f.attack, f.works) for f in found] == [(attack, True)]
+
+
+@pytest.mark.parametrize("closed", [
+    "if not n.startswith('/') or n.startswith('//'):\n        n = '/'\n    return redirect(n)",
+    "return redirect('/a/' + n)", "return redirect(request.referrer or '/')", "return redirect(request.url)",
+    "return redirect(request.headers.get('Referer', '/'))",
+])
+def test_a_redirect_that_stays_home(closed):
+    assert "FLOW-REDIRECT" not in rules(REDIRECT.replace("{}", closed))
+
+
+def test_it_says_what_the_attack_takes_for_granted():
+    """Lo que contesta una función de otra biblioteca no se sabe, ni siquiera cuando sólo se mira uno de sus campos."""
+    source = page("n = request.args['n']\nif lib.resolve(n).name in ('a', 'b'):\n    return redirect(n)\nreturn 'no'", "lib")
+    found = next(f for f in scan_text(source).findings if f.rule == "FLOW-REDIRECT")
+    assert found.assumes == ("«lib.resolve(n).name in ('a', 'b')» da verdadero",)
 
 
 def test_an_escaped_filter_keeps_its_shape():
@@ -131,6 +218,7 @@ BAD_AND_GOOD: dict[str, tuple[str, str]] = {
     "INSECURE-BIND-DJANGO-WILDCARD-HOST": ("ALLOWED_HOSTS = ['*']\n", "ALLOWED_HOSTS = ['example.com']\n"),
     "INSECURE-BIND-PYTHON": ("import uvicorn\nuvicorn.run('a:app', host='0.0.0.0')\n",
                              "import uvicorn\nuvicorn.run('a:app', host='127.0.0.1')\n"),
+    # `session_id` a secas no cuenta: casi siempre es un número de seguimiento.
     "SENSITIVE-DATA-LOG-PY": ("def f(user, logger):\n    logger.info('in: %s', user.password)\n",
                               "def f(user, logger):\n    logger.info('in: %s', len(user.password))\n"),
     "CREDENTIAL-PLAINTEXT-FILE-WRITE-PY": ("def f(x):\n    open('passwords.txt', 'w').write(x)\n",

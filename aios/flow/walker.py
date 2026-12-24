@@ -184,6 +184,8 @@ class Walker(Expressions, Calls):
     def record(self, rule: str, text: str, dirt: Optional[Dirt], line: Optional[int] = None) -> None:
         if dirt is not None and dirt.origin == "local" and rule not in lib.LOCAL_RULES:
             return
+        if dirt is not None and rule == "FLOW-REDIRECT" and lib.SAME_PAGE.match(dirt.input):
+            return
         at = line or self.line
         self.hits.append(Hit(rule, self.file, at, text, dirt and dirt.through(self.file, at)))
 
@@ -211,7 +213,7 @@ class Walker(Expressions, Calls):
                 return None                     # `es_valido(dato)`, de una función que no se conoce, no es un texto
             self.blame(alt.dirt, bool(alt.value))
             return bool(alt.value)
-        if isinstance(alt, (Hostile, Unknown)):
+        if isinstance(alt, (Hostile, Unknown)) or isinstance(alt, Bound) and alt.dirt is not None:
             return None
         if isinstance(alt, Ref):
             content = self.cell(alt, st)

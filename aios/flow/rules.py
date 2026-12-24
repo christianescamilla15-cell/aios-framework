@@ -65,8 +65,8 @@ RULES: dict[str, Rule] = {
         "md5 y sha1 se pueden falsificar",
         "Usa sha256. Si sólo es una clave de caché, dilo: usedforsecurity=False"),
     "CALL-WEAK-HASH-SECRET": Rule(
-        "Un secreto resumido con md5 o sha1 se adivina probando",
-        "Para contraseñas, hashlib.scrypt o argon2. Para firmas, hmac con sha256"),
+        "Una contraseña resumida con md5 o sha1 se adivina probando",
+        "Guárdala con hashlib.scrypt o argon2, que tardan a propósito"),
     "CALL-WEAK-RANDOM": Rule(
         "Este valor secreto se puede predecir",
         "Usa el módulo secrets, por ejemplo secrets.token_urlsafe()"),

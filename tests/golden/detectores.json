@@ -322,8 +322,8 @@
   {
    "regla": "ORG-RESOURCE-SUFFIX-MISSING",
    "archivo": "queues_stack.py",
-   "positivo": "q = sqs.Queue(self, \"Q\", queue_name=\"orders-events\")\n",
-   "negativo": "q = sqs.Queue(self, \"Q\", queue_name=f\"orders-events-{env}\")\n"
+   "positivo": "from aws_cdk import aws_sqs as sqs\nq = sqs.Queue(self, \"Q\", queue_name=\"orders-events\")\n",
+   "negativo": "from aws_cdk import aws_sqs as sqs\nq = sqs.Queue(self, \"Q\", queue_name=f\"orders-events-{env}\")\n"
   },
   {
    "regla": "AWS-CLOUDFRONT-OAI-DEPRECATED",

@@ -86,7 +86,8 @@ def summary(found: list[Finding], hidden: int, result: Review, waived: int) -> s
     if result.gaps:
         names = [*result.unread, *result.unfinished, *result.unreached, *result.too_big, *result.slow,
                  *(f"{file} ({error})" for file, error in result.broken)]
-        lines.append(f"Sin revisar: {', '.join(result.gaps)}: {', '.join(names[:5])}{' …' if len(names) > 5 else ''}")
+        grammar = f" · se lee con la gramática de Python {sys.version_info[0]}.{sys.version_info[1]}" if result.unread else ""
+        lines.append(f"Sin revisar: {', '.join(result.gaps)}: {', '.join(names[:5])}{' …' if len(names) > 5 else ''}{grammar}")
     if result.skipped:
         lines.append(f"Carpetas que no se revisan, por ser generadas, de otros o excluidas: {', '.join(result.skipped[:8])}"
                      f"{' …' if len(result.skipped) > 8 else ''}")

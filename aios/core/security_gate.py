@@ -25,7 +25,6 @@ Configuracion via aios-config.json (seccion `security_gate`):
 
 from __future__ import annotations
 
-import ast
 import fnmatch
 import json
 import os
@@ -47,7 +46,7 @@ from aios.flow.habits import guards_routes, habits
 from aios.flow.rules import RULES as _FLOW_RULES
 from aios.flow.rules import Rule
 from aios.flow.scan import ANY
-from aios.flow.values import PLACE
+from aios.flow.values import PLACE, parse
 
 
 # v3.7.5 · per-regex timeout para evitar catastrophic
@@ -2387,6 +2386,8 @@ def _severity_in_context(rule_id: str, severity: str, text: str, m: re.Match) ->
     elif rule_id == "AWS-CDK-ALB-WITHOUT-WAF":
         if re.search(r"\b(?:wafv2\.CfnWebACLAssociation|WebACLAssociation)\b", text):
             return None
+    elif rule_id == "ORG-RESOURCE-SUFFIX-MISSING" and not re.search(r"(?i)cdk|constructs|boto3|pulumi|aws", text):
+        return None                             # `op.drop_index(…, table_name="ventas")` no crea nada en la nube
     elif rule_id in _NEEDED_KWARG and _call_body_has_kwarg(text, m.end() - 1, _NEEDED_KWARG[rule_id]):
         return None
     return severity
@@ -2434,7 +2435,7 @@ def _findings_by_shape(content: str, rel: str, config: dict, proven: Optional[fr
 
 def _findings_by_habit(texts: dict[str, str]) -> Iterator[Finding]:
     """Lo que se ve en cada programa de Python sin seguir ningún dato."""
-    trees = {rel: ast.parse(text) for rel, text in texts.items()}
+    trees = {rel: parse(text) for rel, text in texts.items()}
     guarded = any(guards_routes(tree) for tree in trees.values())
     for rel, tree in trees.items():
         lines = texts[rel].splitlines()

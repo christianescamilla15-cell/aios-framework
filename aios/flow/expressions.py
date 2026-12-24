@@ -11,7 +11,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Optional
 
 from . import library as lib
-from .values import (NOTHING, NUMBER, PLACE, Bound, Class, DictCell, Dirt, Func, Hostile, Known, ListCell, Module,
+from .values import (CONDITION, NOTHING, NUMBER, PLACE, Bound, Class, DictCell, Dirt, Func, Hostile, Known, ListCell, Module,
                      ObjCell, Opaque, Ref, State, Stop, Unknown, Value, dirt_of, first_dirt, hashable, join, known, slot,
                      strongest)
 
@@ -102,7 +102,9 @@ class Expressions:
         value = self.ev(node.operand, st)
         if isinstance(node.op, ast.Not):
             truth = self.truth(value, st)
-            return known(not truth) if truth is not None else (Unknown("", first_dirt([value])),)
+            return known(not truth) if truth is not None else (Unknown(CONDITION, first_dirt([value])),)
+        if isinstance(node.op, ast.Invert) and any(isinstance(a, Unknown) and a.name == CONDITION for a in value):
+            return value
         fn = {ast.USub: operator.neg, ast.UAdd: operator.pos, ast.Invert: operator.invert}[type(node.op)]
         return self.compute(fn, [value], {}, st)
 
@@ -151,6 +153,8 @@ class Expressions:
                     return (each,)
                 if isinstance(each, Ref) and isinstance(content := self.cell(each, st), ListCell):
                     return self.new(ListCell((), join(*content.items, content.rest), content.kind), st)
+        if isinstance(op, (ast.BitAnd, ast.BitOr)) and any(isinstance(x, Unknown) and x.name == CONDITION for x in (a, b)):
+            return (Unknown(CONDITION, dirt),)  # `(tabla.a == x) | (tabla.b == y)`
         return NUMBER if NUMBER[0] in (a, b) and dirt is None else (Unknown("", dirt),)
 
     def percent(self: "Walker", template: Known, args: Any, st: State) -> Value:
@@ -318,10 +322,10 @@ class Expressions:
         if isinstance(op, (ast.In, ast.NotIn)) and isinstance(b, Ref):
             self._expect(b, a, st)
             found = self._contains(b, a, st)
-            return known(found is not negated, dirt) if found is not None else (Unknown("", dirt),)
+            return known(found is not negated, dirt) if found is not None else (Unknown(CONDITION, dirt),)
         if isinstance(a, Known) and isinstance(b, Known):
             if dirt is not None and dirt.guess and (a.value in (None, True, False) or b.value in (None, True, False)):
-                return (Unknown("", dirt),)     # `revisa(dato) is None`: no se sabe qué devuelve
+                return (Unknown(CONDITION, dirt),)     # `revisa(dato) is None`: no se sabe qué devuelve
             try:
                 return known(bool(_COMPARE[type(op)](a.value, b.value)), dirt)
             except TypeError as error:
@@ -332,7 +336,7 @@ class Expressions:
         solid = [x for x in (a, b) if isinstance(x, (Ref, Func, Class, Module, Bound))]
         if nothing and solid and isinstance(op, (ast.Is, ast.Eq, ast.IsNot, ast.NotEq)):
             return known(negated)
-        return (Unknown("", dirt),)
+        return (Unknown(CONDITION, dirt),)
 
     def _stands_for(self: "Walker", op: ast.cmpop, a: Any, b: Any) -> Optional[bool]:
         """Comparado con algo que sólo se sabe al correr: una clave, una lista de la configuración. Quien usa bien el

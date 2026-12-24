@@ -16,6 +16,8 @@ from collections.abc import Callable, Hashable, Iterable
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
+from .values import parse
+
 # Dos textos sin malicia. Se eligieron para que también sean base64, hexadecimal e identificador válidos, y el
 # segundo además un número: así llegan al destino aunque el código los convierta o los revise.
 HARMLESS = ("abcd", "1234")
@@ -126,7 +128,7 @@ def path_shape(text: str) -> Hashable:
     return posixpath.dirname(posixpath.normpath(text))
 
 
-def url_shape(text: str) -> Hashable:
+def url_shape(text: str) -> tuple[str, str]:
     """El servidor al que se va. Un navegador lee `/\\evil.example` y `///evil.example` como `//evil.example`."""
     clean = re.sub(r"^/{2,}", "//", re.sub(r"[\t\r\n]", "", text.strip()).replace("\\", "/"))
     try:
@@ -137,6 +139,14 @@ def url_shape(text: str) -> Hashable:
         return ("", clean)
 
 
+def redirect_shape(text: str) -> tuple[str, str]:
+    """El servidor al que acaba yendo el navegador. Flask, Django, Starlette y aiohttp mandan `\\` como `%5C`, así que
+    `/\\evil.example` se queda en el sitio. `////evil.example` y `https:///evil.example` no: las diagonales de más se ignoran,
+    y `urlsplit` dice que ninguna de las dos tiene servidor."""
+    sent = re.sub(r"[\t\r\n]", "", text.strip()).replace("\\", "%5C")
+    return url_shape(re.sub(r"(?i)^(https?:)?/{2,}", r"\1//", sent))
+
+
 def ldap_shape(text: str) -> Hashable:
     """Paréntesis, operadores y comodines del filtro. `&`, `|` y `!` sólo operan justo después de un paréntesis (RFC 4515)."""
     return tuple(re.findall(r"\(\s*[&|!]?|\)|\*", re.sub(r"\\[0-9a-fA-F]{2}", "", text)))
@@ -145,7 +155,7 @@ def ldap_shape(text: str) -> Hashable:
 def code_shape(text: str) -> Hashable:
     """Llamadas, accesos e importaciones que ejecutaría Python. Un texto que no es código no ejecuta nada."""
     try:
-        tree = ast.parse(text.strip())
+        tree = parse(text.strip())
     except (SyntaxError, ValueError):
         return "no es código"
     return tuple(sorted(type(n).__name__ for n in ast.walk(tree)
@@ -193,12 +203,17 @@ def _names(text: str) -> set[str]:
     return {word.lower() for word in re.findall(r"\b[^\W\d]\w*", bare)} - _KEYWORDS
 
 
+# Un pedazo de consulta, como el de `where(text(…))`, se comprueba en el lugar donde iría.
+_PIECES = ("SELECT * FROM t WHERE {}", "SELECT * FROM t ORDER BY {}", "SELECT {} FROM t")
+
+
 def sql_works(text: str, normal: Iterable[str]) -> bool:
     """Hay operadores nuevos fuera de las comillas, la frase completa sigue siendo SQL y no nombra columnas inventadas."""
     if _skeleton(text) in map(_skeleton, normal) or _names(text) - set.intersection(*map(_names, normal)):
         return False
-    if any(map(_sql_parses, normal)):
-        return _sql_parses(text)
+    for around in ("{}", *_PIECES):
+        if any(_sql_parses(around.format(usual)) for usual in normal):
+            return _sql_parses(around.format(text))
     # Es de otro motor. Si ni la condición se entiende, no hay cómo comprobarlo y no se promete.
     return any(_sql_parses(_condition(usual)) for usual in normal) and _sql_parses(_condition(text))
 
@@ -220,7 +235,7 @@ def shell_works(text: str, _normal: Iterable[str]) -> bool:
 def _is_statement(text: str) -> bool:
     """`x = 1` sólo se puede correr con `exec`."""
     try:
-        return any(not isinstance(node, ast.Expr) for node in ast.parse(text.strip()).body)
+        return any(not isinstance(node, ast.Expr) for node in parse(text.strip()).body)
     except (SyntaxError, ValueError):
         return False
 
@@ -228,7 +243,7 @@ def _is_statement(text: str) -> bool:
 def code_works(text: str, normal: Iterable[str]) -> bool:
     """`eval` sólo acepta expresiones. El ataque puede ser otra cosa si algún texto normal ya lo era."""
     try:
-        tree = ast.parse(text.strip())
+        tree = parse(text.strip())
     except (SyntaxError, ValueError):
         return False
     if (len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr)) and not any(map(_is_statement, normal)):
@@ -264,9 +279,16 @@ def html_works(text: str, _normal: Iterable[str]) -> bool:
     return tags.runs
 
 
+# `https://bueno` + `.evil.example` sí le pertenece a quien ataca; `https://.evil.example` no lleva a ningún lado.
+_HIS = re.compile(r"([\w-]+\.)*evil\.example")
+
+
 def url_works(text: str, _normal: Iterable[str]) -> bool:
-    host = url_shape(text)
-    return isinstance(host, tuple) and str(host[-1]).endswith("evil.example")
+    return _HIS.fullmatch(url_shape(text)[-1]) is not None
+
+
+def redirect_works(text: str, _normal: Iterable[str]) -> bool:
+    return _HIS.fullmatch(redirect_shape(text)[-1]) is not None
 
 
 def ldap_works(text: str, _normal: Iterable[str]) -> bool:
@@ -330,14 +352,15 @@ FAMILIES: dict[str, Family] = {f.rule: f for f in (
            ("<script>alert(1)</script>", '"><img src=x onerror=alert(1)>', "'><img src=x onerror=alert(1)>",
             '" onfocus="alert(1)', "' onfocus='alert(1)", "javascript:alert(1)", "<img src=x onerror=alert(1)>"), html_works),
     Family("FLOW-SSRF", 918, "HIGH", url_shape,
-           (".evil.example/x", "@evil.example/x", "https://evil.example/x", "//evil.example/x"), url_works),
+           ("evil.example/x", ".evil.example/x", "@evil.example/x", "https://evil.example/x", "//evil.example/x"), url_works),
     Family("FLOW-XXE", 611, "HIGH", exact),
     Family("FLOW-LDAP", 90, "HIGH", ldap_shape, ("*)(uid=*", "*", "x)(|(uid=*", "*))(|(uid=*"), ldap_works),
     Family("FLOW-XPATH", 643, "HIGH", xpath_shape,
            ("' or '1'='1", "'or'1'='1", '" or "1"="1', "1 or 1=1", "'] | //*['"), xpath_works),
-    Family("FLOW-REDIRECT", 601, "MEDIUM", url_shape,
-           (".evil.example/x", "@evil.example/x", "https://evil.example/x", "//evil.example/x", "/\\evil.example/x",
-            "/evil.example/x"), url_works),
+    Family("FLOW-REDIRECT", 601, "MEDIUM", redirect_shape,
+           ("evil.example/x", ".evil.example/x", "@evil.example/x", "https://evil.example/x", "/evil.example/x", "//evil.example/x",
+            "////evil.example/x", "https:///evil.example/x"), redirect_works,
+           harmless_shapes=(("", ""),)),       # se queda en el mismo sitio
     Family("FLOW-SESSION", 501, "LOW", exact),
 )}
 

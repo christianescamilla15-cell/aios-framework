@@ -12,7 +12,6 @@ import heapq
 import itertools
 import json
 import sys
-import warnings
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
@@ -24,7 +23,8 @@ from .attacks import CALLS, FAMILIES, HARMLESS, Family
 from .calls import _closed_type
 from .names import WORDS, Names
 from .samples import COMMON
-from .values import NOTHING, NUMBER, Class, Dirt, Func, Hostile, Known, ListCell, Module, ObjCell, OutOfSteps, Ref, State, Stop, Unknown, Value, join
+from .values import (NOTHING, NUMBER, Class, Dirt, Func, Hostile, Known, ListCell, Module, ObjCell, OutOfSteps, Ref, State, Stop,
+                     Unknown, Value, join, parse)
 from .walker import Frame, Hit, Walker
 
 Site = tuple[str, str, int]                     # regla, archivo, línea
@@ -204,10 +204,10 @@ class Project:
         """Lee un archivo y lo recorre una vez, para conocer sus nombres."""
         if file in self.modules:
             return self.modules[file]
+        if file in self.unread:
+            return None
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                tree = ast.parse(text, filename=file)
+            tree = parse(text, file)
         except (SyntaxError, ValueError, RecursionError):
             self.unread.append(file)
             return None

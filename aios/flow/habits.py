@@ -102,7 +102,7 @@ _LOG_LEVELS = frozenset({"debug", "info", "warning", "warn", "error", "exception
 _KEY_FILE = re.compile(r"(^|[/_.-])(passwords?|passwd|secrets?|credentials?|api[-_]?keys?|private[-_]?key|token)([/_.-]|$)"
                        r"|(^|/)\.env|\.(pem|key)$", re.IGNORECASE)
 _SECRET = re.compile(r"(^|_)(passw(or)?d|pwd|passphrase|contrase(n|ñ)a|secret(_key)?|api_?key|private_?key|credentials?|bearer|"
-                     r"(access|refresh|auth|api|session|bearer|id|csrf|jwt)_?token|session_?id)$", re.IGNORECASE)
+                     r"(access|refresh|auth|api|session|bearer|id|csrf|jwt)_?token)$", re.IGNORECASE)
 
 
 def _call(call: ast.Call, names: dict[str, str]) -> Iterator[Habit]:

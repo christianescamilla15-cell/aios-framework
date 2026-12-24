@@ -8,6 +8,8 @@ lo que llega se evalúan en vez de adivinarse.
 from __future__ import annotations
 
 import ast
+import re
+import warnings
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Optional
 
@@ -27,6 +29,23 @@ class OutOfSteps(Exception):
 
 class Opaque(Exception):
     """No se puede calcular con datos concretos."""
+
+
+# Python 3.14 deja escribir `except A, B:` sin paréntesis; quien revisa con un Python anterior también tiene que leerlo.
+_BARE_EXCEPT = re.compile(r"^([ \t]*except\*?[ \t]+)([\w.]+(?:[ \t]*,[ \t]*[\w.]+)+)(?=[ \t]*:)", re.MULTILINE)
+
+
+def parse(text: str, file: str = "<texto>") -> ast.Module:
+    """El árbol del programa, sin los avisos de Python (`"\\d"` mal escapado), que son del autor y no de quien revisa."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        try:
+            return ast.parse(text, filename=file)
+        except SyntaxError:
+            newer = _BARE_EXCEPT.sub(r"\1(\2)", text)
+            if newer == text:
+                raise
+            return ast.parse(newer, filename=file)
 
 
 @dataclass(frozen=True)
@@ -102,7 +121,10 @@ class Bound:
 
     @property
     def dirt(self) -> Optional[Dirt]:
-        """`dato.title` sin llamar, en un objeto que armó quien está afuera, es un campo y no un método."""
+        """`dato.title` sin llamar, en un objeto que armó quien está afuera, es un campo y no un método. Y un campo de lo
+        que contestó una función desconocida, como `resuelve(dato).nombre`, depende del dato aunque no lo traiga."""
+        if isinstance(self.owner, Known) and self.owner.dirt is not None and self.owner.dirt.guess:
+            return None if hasattr(self.owner.value, self.attr) else replace(self.owner.dirt, kind="about")
         return self.owner.dirt if isinstance(self.owner, Hostile) else None
 
 
@@ -184,6 +206,7 @@ Value = tuple[Alternative, ...]
 NOTHING: Value = (Unknown(),)
 NUMBER: Value = (Unknown("#"),)                 # no se sabe cuánto vale, pero es un número: no puede traer texto
 NONE: Value = (Known(None),)
+CONDITION = "¿?"                                 # lo que da comparar: sí, no, o un pedazo de consulta con el dato aparte
 
 
 class Module:

@@ -82,7 +82,7 @@
       "properties": {
         "scaffold_script": {
           "type": "string",
-          "description": "Ruta absoluta a nemesis-engagements/_catalog/scaffold.py"
+          "description": "Ruta absoluta a nemesis-engagements/_catalog/scaffold.py. Sólo la usa `aios engagement`; a un agente por MCP se la nombra la persona en AIOS_ENGAGEMENT_SCRIPT"
         },
         "quarter_default": {
           "type": "string",

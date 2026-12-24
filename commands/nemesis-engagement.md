@@ -28,6 +28,9 @@ externo · FROZEN by default (2099 + signatures pending).
 }
 ```
 
+Esto vale para la terminal, donde la persona ya eligió el proyecto. Un agente conectado por MCP no lee el script de
+ahí, porque un proyecto ajeno podría nombrar el que quisiera: se lo da la persona en `AIOS_ENGAGEMENT_SCRIPT`.
+
 ## Pasos
 
 1. Ver catalogo de apps disponibles:

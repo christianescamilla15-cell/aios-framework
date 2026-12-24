@@ -1,6 +1,7 @@
 # ADR 0002 · Detectores de seguridad por expresión regular, embebidos y con tiempo máximo
 
-- Estado: aceptada · Fecha: 2026-11-24 (registra una decisión vigente desde la 1.7)
+- Estado: aceptada · Fecha: 2026-11-24 (registra una decisión vigente desde la 1.7) · Para Python la cambia el
+  [ADR 0005](0005-seguir-el-dato-y-probar-el-ataque.md)
 
 ## Contexto
 AIOS tiene que dar un primer barrido de seguridad sobre repositorios heredados heterogéneos (Python, C#,

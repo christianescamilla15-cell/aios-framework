@@ -21,7 +21,14 @@ exacto) y en el código como `nosemgrep: <regla> -- motivo`.
 
 ## Controles del propio producto
 
-AIOS analiza código ajeno, así que trata su entrada como no confiable:
+Dowser y AIOS analizan código ajeno, así que tratan su entrada como no confiable:
+
+- **No se ejecuta el programa que se revisa**: `dowser` lo lee como texto. (`aios ensemble`, `aios release` y
+  `aios engagement` sí corren herramientas y pruebas del proyecto: son para código propio.)
+- **El proyecto no manda**: su configuración no puede mandar código a un modelo, elegir un script ni una dirección. Eso lo
+  autoriza la persona con variables de entorno ([ADR 0006](docs/adr/0006-que-pide-el-proyecto-y-que-autoriza-la-persona.md)).
+- **Agentes por MCP** encerrados en las carpetas que la persona nombró; sus nombres y direcciones no pueden pasar por
+  opciones de la línea de comandos.
 
 - **XML de terceros** (cobertura, `.config` del repo escaneado) con `defusedxml`: sin entidades ni DTD.
 - **Expresiones regulares** con tiempo máximo por archivo (`AIOS_REGEX_TIMEOUT_SECONDS`) contra ReDoS.
@@ -30,7 +37,7 @@ AIOS analiza código ajeno, así que trata su entrada como no confiable:
 - **Hallazgos y reportes**: los valores de credenciales se redactan (drift, PII, literales prohibidos); el
   servidor MCP cuenta los literales prohibidos pero no los devuelve.
 - **Bitácora de firmas** append-only encadenada por SHA-256 (`aios governance audit` detecta ediciones).
-- Pruebas de regresión: `tests/test_endurecimiento.py`, `tests/test_kiro_integration.py`.
+- Pruebas de regresión: `tests/test_boundaries.py`, `tests/test_endurecimiento.py`, `tests/test_kiro_integration.py`.
 
 ## Datos de ejemplo
 

@@ -16,4 +16,23 @@ fi
 "$AIOS" governance check --app billing --root . >/dev/null             # naming.yaml + approvals.yaml
 "$AIOS" governance request --type bd-access --app billing --format md --output ./req --audit-root . >/dev/null
 ls req/*.md >/dev/null                                                 # plantillas Jinja2 dentro del paquete
+
+# dowser, sobre un programa con una falla: tiene que encontrarla (sale con 1) y contarla en los dos idiomas.
+DOWSER="$(dirname "$AIOS")/dowser"
+mkdir programa
+cat > programa/app.py <<'PY'
+from flask import Flask, request
+app = Flask(__name__)
+
+@app.get("/read")
+def read():
+    return open("/srv/files/" + request.args["name"].replace("../", "")).read()
+PY
+for idioma in "" "--en"; do
+  codigo=0
+  # shellcheck disable=SC2086
+  "$DOWSER" $idioma programa > dowser.txt || codigo=$?
+  [ "$codigo" = 1 ] && grep -q "FLOW-PATH" dowser.txt || { echo "humo: dowser no vio la falla"; cat dowser.txt; exit 1; }
+done
+grep -q "Whoever sends this value" dowser.txt
 echo "humo: OK"

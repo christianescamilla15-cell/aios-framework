@@ -16,7 +16,7 @@ from typing import Any, Optional
 from . import library as lib
 from .calls import Calls
 from .expressions import Expressions
-from .values import (NOTHING, Bound, Class, DictCell, Dirt, Frame, Func, Hostile, Known, ListCell, Module, ObjCell,
+from .values import (NOTHING, Bound, Class, DictCell, Dirt, Frame, Func, Hostile, Known, ListCell, ObjCell,
                      OutOfSteps, Ref, State, Stop, Unknown, Value, dirt_of, first_dirt, hashable, join, join_states, known)
 
 MAX_STEPS = 30_000                              # más que esto y el recorrido se declara sin terminar

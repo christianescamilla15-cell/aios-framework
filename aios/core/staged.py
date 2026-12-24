@@ -13,6 +13,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from aios.words import Phrase
+
 # Sin --no-renames, un archivo renombrado y editado cuenta como «renombrado» y el filtro lo deja fuera. Con -z, git no les
 # pone comillas a los nombres con acentos.
 CHANGED = ("diff", "--cached", "--name-only", "--no-renames", "--diff-filter=ACM")
@@ -26,7 +28,7 @@ def _git(folder: Path, *args: str) -> bytes:
     try:
         return subprocess.run(["git", *args], cwd=folder, capture_output=True, check=True, timeout=120).stdout
     except (OSError, subprocess.SubprocessError) as error:
-        raise NoRepository("git no pudo leer lo que está por guardarse; ¿es un repositorio?") from error
+        raise NoRepository(Phrase("git no pudo leer lo que está por guardarse; ¿es un repositorio?")) from error
 
 
 @contextmanager

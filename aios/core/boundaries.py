@@ -15,6 +15,8 @@ import re
 from pathlib import Path
 from typing import Optional
 
+from aios.words import Phrase
+
 MCP_ROOTS = "AIOS_MCP_ROOTS"  # carpetas que puede revisar un agente, separadas como en PATH
 ENGAGEMENT_SCRIPT = "AIOS_ENGAGEMENT_SCRIPT"  # el generador de expedientes que puede correr un agente
 ARENA_HOSTS = "AIOS_ARENA_HOSTS"  # servidores, además de esta máquina, contra los que se puede atacar
@@ -103,9 +105,10 @@ def model_settings(asked: dict) -> dict:
     if provider == "mock":
         return dict(asked)
     if provider not in PROVIDERS:
-        raise NotAllowed(f"el proyecto pide un modelo que no se conoce; los que hay son {', '.join(PROVIDERS)}")
+        raise NotAllowed(Phrase("el proyecto pide un modelo que no se conoce; los que hay son {known}", known=", ".join(PROVIDERS)))
     if provider != _setting(LLM_PROVIDER).lower():
-        raise NotAllowed(f"el proyecto pide mandarle partes de su código a {provider}; para permitirlo, {LLM_PROVIDER}={provider}")
+        raise NotAllowed(Phrase("el proyecto pide mandarle partes de su código a {provider}; para permitirlo, {setting}={provider}",
+                                provider=provider, setting=LLM_PROVIDER))
     return {**asked, "provider": provider, "api_key_env": _setting(LLM_KEY_ENV),
             "ollama_host": _setting(OLLAMA_HOST) or "http://localhost:11434",
             "max_calls_per_scan": min(int(asked.get("max_calls_per_scan", 50)), int(_setting(LLM_MAX_CALLS) or 50))}

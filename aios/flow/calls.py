@@ -555,7 +555,7 @@ class Calls:
             found = self._attribute_outside(Unknown(owner), last)
             return found if first_dirt([found]) is not None else None
         if name in lib.LOCAL_TEXTS:
-            return self.typed(self.outside("local", f"{last}()").at(f" (línea {self.line})" if last != "read" else ""))
+            return self.typed(self.outside("local", f"{last}()").at(f":{self.line}" if last != "read" else ""))
         if name in lib.LOCAL_LISTS:
             return self.local_list(name)
         if name in lib.LOCAL_OBJECTS:

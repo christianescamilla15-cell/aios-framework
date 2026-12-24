@@ -18,6 +18,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Optional
 
+from aios.words import Phrase
+
 from . import library as lib
 from .attacks import CALLS, FAMILIES, HARMLESS, Family
 from .calls import _closed_type
@@ -326,7 +328,7 @@ def _argument(walker: Walker, entry: Entry, param: ast.arg, index: int, default:
             converter = place.group(1) or place.group(2) or "string"
             if converter in ("int", "float", "uuid", "any") or _closed_type(note):
                 return NUMBER
-            said = walker.says(walker.outside("web", f"{name}, en la ruta {entry.route}"))
+            said = walker.says(walker.outside("web", f"{name} ({entry.route})"))
             if converter != "path" and "/" in said.value:       # por ahí una diagonal no puede llegar
                 if said.dirt is not None:
                     walker.sent[said.dirt.input] = HARMLESS[0]
@@ -675,12 +677,12 @@ class Scanner:
     def _assumed(self, entry: Entry, family: Family, shot: Shot) -> tuple[str, ...]:
         """De qué depende el ataque que no se puede saber leyendo el código: lo que hacen funciones de otras bibliotecas."""
         guess = shot.hit.dirt.guess if shot.hit.dirt else ""
-        out = [f"{guess} no cambia el dato"] if guess else []
+        out = [Phrase("{name} no cambia el dato", name=guess)] if guess else []
         for key in list(shot.run.supposed)[:MAX_INPUTS]:
             holds = [v for v in (True, False) if self._repeats(entry, family, shot, shot.run.sent, {key: v}) is not None]
             if len(holds) == 1:
-                out.append(f"«{key[2]}» da {'verdadero' if holds[0] else 'falso'}")
-        return (*out, *(f"{name} lo deja pasar" for name in shot.run.passed))
+                out.append(Phrase("«{condition}» da verdadero" if holds[0] else "«{condition}» da falso", condition=key[2]))
+        return (*out, *(Phrase("{name} lo deja pasar", name=name) for name in shot.run.passed))
 
     def _repeats(self, entry: Entry, family: Family, shot: Shot, sent: dict[str, str],
                  forced: Optional[dict[tuple[str, int, str], bool]] = None) -> Optional[Shot]:

@@ -45,6 +45,7 @@ from aios.flow.habits import KINDS as _HABITS
 from aios.flow.habits import guards_routes, habits
 from aios.flow.rules import RULES as _FLOW_RULES
 from aios.flow.rules import Rule
+from aios.words import SPANISH, Language, Phrase
 from aios.flow.scan import ANY
 from aios.flow.values import PLACE, parse
 
@@ -304,14 +305,14 @@ class Review:
     def gaps(self) -> list[str]:
         """Lo que falta por revisar, en frases cortas. Vacío si se revisó todo."""
         parts = (
-            (self.too_big, "archivo demasiado grande", "archivos demasiado grandes"),
-            (self.unread, "archivo de Python que no se pudo leer", "archivos de Python que no se pudieron leer"),
-            (self.unfinished, "función sin terminar de revisar", "funciones sin terminar de revisar"),
-            (self.unreached, "destino que no se pudo probar", "destinos que no se pudieron probar"),
-            (self.broken, "archivo en el que falló el motor", "archivos en los que falló el motor"),
-            (self.slow, "archivo donde una regla tardó demasiado", "archivos donde una regla tardó demasiado"),
+            (self.too_big, "{n} archivo demasiado grande", "{n} archivos demasiado grandes"),
+            (self.unread, "{n} archivo de Python que no se pudo leer", "{n} archivos de Python que no se pudieron leer"),
+            (self.unfinished, "{n} función sin terminar de revisar", "{n} funciones sin terminar de revisar"),
+            (self.unreached, "{n} destino que no se pudo probar", "{n} destinos que no se pudieron probar"),
+            (self.broken, "{n} archivo en el que falló el motor", "{n} archivos en los que falló el motor"),
+            (self.slow, "{n} archivo donde una regla tardó demasiado", "{n} archivos donde una regla tardó demasiado"),
         )
-        return [f"{len(items)} {one if len(items) == 1 else many}" for items, one, many in parts if items]
+        return [Phrase(one if len(items) == 1 else many, n=len(items)) for items, one, many in parts if items]
 
 
 # Extension groups · detectores se filtran por ext para evitar meta-FPs
@@ -2235,10 +2236,10 @@ def _read_config(root: Path) -> tuple[dict, str]:
     try:
         data = json.loads(cfg_file.read_text(encoding="utf-8"))
     except (ValueError, OSError) as error:
-        return merged, f"aios-config.json no se pudo leer ({error}): se usaron los valores de fábrica"
+        return merged, Phrase("aios-config.json no se pudo leer ({error}): se usaron los valores de fábrica", error=error)
     user = data.get("security_gate", {}) if isinstance(data, dict) else None
     if not isinstance(user, dict):
-        return merged, "aios-config.json no tiene la forma esperada: se usaron los valores de fábrica"
+        return merged, Phrase("aios-config.json no tiene la forma esperada: se usaron los valores de fábrica")
     merged.update(user)
     return merged, ""
 
@@ -2458,7 +2459,7 @@ def _findings_by_flow(flow: FlowReport, root: Path, texts: dict[str, str]) -> It
         snippet = lines[f.line - 1].strip()[:160] if 0 < f.line <= len(lines) else ""
         yield Finding(f"CWE-{f.cwe}", f.severity, f.rule, f.file, f.line, snippet, origin=f.origin,
                       origin_kind=f.origin_kind, trail=list(f.trail), attack=f.attack, result=f.result, works=f.works,
-                      others=[(name, "el valor que espera el programa" if text == PLACE else text)
+                      others=[(name, Phrase("el valor que espera el programa") if text == PLACE else text)
                               for name, text in f.others if text != ANY], assumes=list(f.assumes))
 
 
@@ -2496,7 +2497,7 @@ def review(root: Path, config: Optional[dict] = None, files: Optional[Iterable[s
     try:
         classifier = _load_llm_classifier(cfg)
     except NotAllowed as refusal:
-        out.notes.append(str(refusal))
+        out.notes.append(refusal.args[0])
     for finding in found:
         _enrich_finding_with_ontology(finding, ontology)
         _enrich_finding_with_llm(finding, root, classifier)
@@ -2548,23 +2549,27 @@ def by_severity(finding: Finding) -> tuple[int, bool]:
     return rank, not (finding.attack and finding.works)
 
 
-def explain(rule_id: str) -> Rule:
+def explain(rule_id: str, say: Language = SPANISH) -> Rule:
     """Qué significa una regla y cómo se corrige. Las que van por forma dicen las dos cosas en una sola frase."""
+    if rule_id.startswith("FORBIDDEN-LITERAL-"):
+        return Rule(say("Un literal que este proyecto prohíbe"), say("Quítalo del código; si es un secreto, cámbialo también"))
+    if say.english:
+        from aios.english import RULES, SHAPES
+        return RULES.get(rule_id) or Rule(SHAPES.get(rule_id, ""), "")
     if rule_id in _FLOW_RULES:
         return _FLOW_RULES[rule_id]
-    if rule_id.startswith("FORBIDDEN-LITERAL-"):
-        return Rule("Un literal que este proyecto prohíbe", "Quítalo del código; si es un secreto, cámbialo también")
     return Rule(next((desc for _, _, rule, _, desc, _ in _DETECTORS if rule == rule_id), ""), "")
 
 
-def as_dict(finding: Finding) -> dict:
+def as_dict(finding: Finding, say: Language = SPANISH) -> dict:
     """Un hallazgo listo para JSON, con lo que hace falta para entenderlo y corregirlo."""
-    rule = explain(finding.rule_id)
+    rule = explain(finding.rule_id, say)
     out: dict = {"cwe": finding.cwe, "severity": finding.severity, "rule_id": finding.rule_id, "file": finding.file,
                  "line": finding.line, "title": rule.title}
     optional = {
         "fix": rule.fix, "origin": finding.origin, "origin_kind": finding.origin_kind, "attack": finding.attack,
-        "with": dict(finding.others), "assumes": finding.assumes, "result": finding.result[:400], "trail": [f"{file}:{line}" for file, line in finding.trail],
+        "with": {name: say.tell(text) for name, text in finding.others}, "assumes": [say.tell(text) for text in finding.assumes],
+        "result": finding.result[:400], "trail": [f"{file}:{line}" for file, line in finding.trail],
         "also": [f"{file}:{line}" for file, line in finding.also],
     }
     out.update({name: value for name, value in optional.items() if value})

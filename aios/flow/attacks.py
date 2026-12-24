@@ -138,8 +138,8 @@ def url_shape(text: str) -> Hashable:
 
 
 def ldap_shape(text: str) -> Hashable:
-    """Paréntesis, operadores y comodines del filtro."""
-    return tuple(re.findall(r"[()&|!*]", re.sub(r"\\[0-9a-fA-F]{2}", "", text)))
+    """Paréntesis, operadores y comodines del filtro. `&`, `|` y `!` sólo operan justo después de un paréntesis (RFC 4515)."""
+    return tuple(re.findall(r"\(\s*[&|!]?|\)|\*", re.sub(r"\\[0-9a-fA-F]{2}", "", text)))
 
 
 def code_shape(text: str) -> Hashable:

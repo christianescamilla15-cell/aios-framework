@@ -212,7 +212,7 @@ def _find_cross_file(root: Path, snippet: str, current_file: str,
         cmd_result = subprocess.run(
             ["grep", "-rn", "--include=*.cs", "--include=*.py",
              "--include=*.java", "--include=*.php", "--include=*.cbl",
-             "--include=*.config", "--include=*.xml", "-F", token, str(root)],
+             "--include=*.config", "--include=*.xml", "-F", "-e", token, "--", str(root)],
             capture_output=True, text=True, timeout=10, check=False,
         )
         if cmd_result.returncode in (0, 1):

@@ -617,14 +617,19 @@ def compare(seed: int, tally: Tally, folder: Path, amount: int = 250) -> None:
         tally.missed.append((seed, rule, str(works)))
 
 
+def check(seed: int, tally: Tally) -> None:
+    """Arma el programa de esa semilla y lo compara en una carpeta que después se borra."""
+    with tempfile.TemporaryDirectory(prefix="dw") as name:
+        (Path(name) / "datos").mkdir()
+        compare(seed, tally, Path(name))
+
+
 def main(argv: list[str]) -> int:
     amount = int(argv[0]) if argv else 300
     first = int(argv[argv.index("--semilla") + 1]) if "--semilla" in argv else 1
     tally = Tally()
     for seed in range(first, first + amount):
-        with tempfile.TemporaryDirectory(prefix="dw") as name:
-            (Path(name) / "datos").mkdir()
-            compare(seed, tally, Path(name))
+        check(seed, tally)
     if amount == 1:
         print(re.sub(r"(?s)^.*?(@app)", r"\1", build(random.Random(first)).source))
     for name, count in tally.counts.most_common():

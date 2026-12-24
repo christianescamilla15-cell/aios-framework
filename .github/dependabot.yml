@@ -16,6 +16,22 @@ updates:
       npm-vscode-extension-menores:
         update-types: [minor, patch]
     open-pull-requests-limit: 5
+  - package-ecosystem: npm
+    directory: /demo
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }   # no proponer versiones con menos de una semana publicadas
+    groups:                       # menores y parches juntos: un PR por semana; las mayores van solas
+      npm-demo-menores:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+  - package-ecosystem: pip
+    directory: /demo
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }   # no proponer versiones con menos de una semana publicadas
+    groups:                       # menores y parches juntos: un PR por semana; las mayores van solas
+      pip-demo-menores:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }

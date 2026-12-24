@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dowser · Tapa la fuga</title>
+<meta name="description" content="Corrige un programa en Python hasta que no se cuele nada. Dowser busca con qué entrar y la página lo corre de verdad para comprobarlo.">
+<meta name="theme-color" content="#f6c945">
+<meta property="og:title" content="Dowser · Tapa la fuga / Plug the leak">
+<meta property="og:description" content="Fix the program until nothing gets in. Dowser looks for a way in, and the page runs the real thing to prove it.">
+<meta property="og:image" content="https://ch-demo-aios.vercel.app/og.png">
+<meta property="og:url" content="https://ch-demo-aios.vercel.app/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="alternate" hreflang="es" href="https://ch-demo-aios.vercel.app/?lang=es">
+<link rel="alternate" hreflang="en" href="https://ch-demo-aios.vercel.app/?lang=en">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/spline-sans-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script src="lang.js"></script>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <p class="name">Dowser</p>
+  <nav>
+    <a href="?lang=en" lang="en" hreflang="en" data-to="en">English</a><a href="?lang=es" lang="es" hreflang="es" data-to="es">Español</a>
+    <a href="https://github.com/christianescamilla15-cell/aios-framework"><span data-es>Código</span><span data-en>Code</span></a>
+  </nav>
+</header>
+
+<main>
+  <div class="intro">
+    <h1><span data-es>Tapa la fuga</span><span data-en>Plug the leak</span></h1>
+    <p data-es>Estos programas intentan defenderse de quien les escribe, y no les alcanza. Corrige el código. Dowser busca otra manera de
+      colarse, y la página corre el programa de verdad para comprobarlo.</p>
+    <p data-en>These programs try to defend themselves from whoever writes to them, and fall short. Fix the code. Dowser looks for another
+      way in, and the page runs the real program to prove it.</p>
+  </div>
+
+  <div class="game">
+    <div class="tabs" role="tablist"></div>
+    <div class="board" role="tabpanel">
+      <div class="editor">
+        <i class="stream" hidden></i>
+        <pre class="ink" aria-hidden="true"></pre>
+        <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off"></textarea>
+      </div>
+      <section class="verdict" aria-live="polite" aria-busy="false"></section>
+    </div>
+  </div>
+
+  <section class="use">
+    <h2><span data-es>En tu proyecto</span><span data-en>In your project</span></h2>
+    <div>
+      <pre tabindex="0"><code>pipx install git+https://github.com/christianescamilla15-cell/aios-framework@v5.0.0
+<span data-es>dowser .</span><span data-en>dowser --en .</span></code></pre>
+      <p data-es>Lee los archivos de Python sin ejecutarlos, sigue lo que entra desde fuera hasta donde puede hacer daño y prueba ahí
+        cada ataque de su lista. Si uno pasa, te da el texto exacto para que lo compruebes tú. Entiende Flask, FastAPI y Django, y no
+        manda tu código a ningún lado.</p>
+      <p data-en>It reads your Python files without running them, follows what comes in from outside to where it can do harm, and tries
+        every attack on its list there. If one gets through, you get the exact text so you can check it yourself. It understands Flask,
+        FastAPI and Django, and sends your code nowhere.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2><span data-es>Qué tan bien ve</span><span data-en>How well it sees</span></h2>
+    <div>
+      <div class="scroll" tabindex="0">
+      <table data-es>
+        <thead><tr><td></td><th scope="col">Fallas que ve</th><th scope="col">Avisos falsos</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Dowser</th><td>221 de 223</td><td>0 de 392</td></tr>
+          <tr><th scope="row">Bandit</th><td>25 de 223</td><td>53 de 392</td></tr>
+        </tbody>
+      </table>
+      <table data-en>
+        <thead><tr><td></td><th scope="col">Flaws it sees</th><th scope="col">False alarms</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Dowser</th><td>221 of 223</td><td>0 of 392</td></tr>
+          <tr><th scope="row">Bandit</th><td>25 of 223</td><td>53 of 392</td></tr>
+        </tbody>
+      </table>
+      </div>
+      <p data-es>Es la mitad de OWASP Benchmark que no leí mientras lo programaba; lo de Bandit lo publica el propio OWASP. Las dos mitades salen del mismo generador, así que
+        también lo comparé con mil programas al azar, corridos de verdad: ninguna falla sin avisar y ningún ataque que no funcionara.
+        <a href="https://github.com/christianescamilla15-cell/aios-framework/blob/main/docs/mediciones.md">Cómo se midió</a>.</p>
+      <p data-en>That is the half of OWASP Benchmark I didn't read while writing it; Bandit's results are published by OWASP itself. Both halves come out of the same generator, so I also
+        compared it with a thousand random programs, actually run: no flaw left unsaid and no attack that didn't work.
+        <a href="https://github.com/christianescamilla15-cell/aios-framework/blob/main/docs/mediciones.md">How it was measured</a> (in Spanish).</p>
+    </div>
+  </section>
+
+  <section>
+    <h2><span data-es>Lo que no ve</span><span data-en>What it doesn't see</span></h2>
+    <div>
+      <ul data-es>
+        <li>Un ataque que no está en su lista. «Seco» quiere decir que resistió los que conoce.</li>
+        <li>Lo que hace por dentro otra biblioteca. Si el ataque depende de eso, lo dice.</li>
+        <li>Errores de diseño: permisos de más, o un precio que cualquiera puede cambiar.</li>
+        <li>Otros lenguajes. Ahí sólo reconoce formas sospechosas, sin probar nada.</li>
+      </ul>
+      <ul data-en>
+        <li>An attack that isn't on its list. “Dry” means it stood up to the ones it knows.</li>
+        <li>What another library does inside. If the attack depends on that, it says so.</li>
+        <li>Design mistakes: a permission too many, or a price anybody can change.</li>
+        <li>Other languages. There it only recognizes suspicious shapes and proves nothing.</li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <p><span data-es>Hecho por</span><span data-en>Made by</span> <a href="https://christianhernandez.vercel.app">Christian Hernández</a>.
+    <span data-es>Nada de lo que escribes aquí sale de tu navegador.</span><span data-en>Nothing you type here leaves your browser.</span></p>
+</footer>
+</body>
+</html>

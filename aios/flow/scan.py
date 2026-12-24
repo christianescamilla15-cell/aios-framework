@@ -25,9 +25,9 @@ from .attacks import CALLS, FAMILIES, HARMLESS, Family
 from .calls import _closed_type
 from .names import WORDS, Names
 from .samples import COMMON
-from .values import (NOTHING, NUMBER, Class, Dirt, Func, Hostile, Known, ListCell, Module, ObjCell, OutOfSteps, Ref, State, Stop,
-                     Unknown, Value, join, parse)
-from .walker import Frame, Hit, Walker
+from .values import (NOTHING, NUMBER, Class, Dirt, Frame, Func, Hostile, Known, ListCell, Module, ObjCell, OutOfSteps, Ref, State,
+                     Stop, Unknown, Value, join, parse)
+from .walker import Hit, Walker
 
 Site = tuple[str, str, int]                     # regla, archivo, línea
 

@@ -331,3 +331,14 @@ def join_states(*states: Optional[State]) -> Optional[State]:
                 heap[cell] = content if held is None else _join_cells(held, content)
         out = State(env, heap)
     return out
+
+
+@dataclass
+class Frame:
+    """Una llamada en curso: qué función es y con qué ha terminado hasta ahora."""
+
+    func: Optional[Func]
+    module: Module
+    returns: list[tuple[Value, State, int]] = field(default_factory=list)
+    yields: list[Value] = field(default_factory=list)
+    raised: bool = False

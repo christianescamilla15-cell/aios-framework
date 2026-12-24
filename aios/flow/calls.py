@@ -12,11 +12,14 @@ from typing import Any, Optional
 
 from . import library as lib
 from .samples import example
-from .values import (CONDITION, NONE, NOTHING, NUMBER, PLACE, Bound, Class, DictCell, Dirt, Func, Hostile, Known, ListCell, Module,
-                     ObjCell, Ref, State, Stop, Unknown, Value, alike, dirt_of, first_dirt, hashable, join, join_states,
+from .values import (CONDITION, NONE, NOTHING, NUMBER, PLACE, Bound, Class, DictCell, Dirt, Frame, Func, Hostile, Known, ListCell,
+                     Module, ObjCell, Ref, State, Stop, Unknown, Value, alike, dirt_of, first_dirt, hashable, join, join_states,
                      known, slot, strongest)
 
 Kwargs = dict[str, Value]
+
+TIRED = 1_500                                   # pasos a partir de los cuales ya no se entra otra vez a una función inerte
+MAX_DEPTH = 12
 
 # Funciones que consultan, guardan o avisan: lo que devuelven no es el texto que recibieron.
 _LOOKUPS = re.compile(r"(?i)^_*(get|find|query|filter|fetch|load|select|exist|check|valid|verif|is_|is[A-Z]|has|count|create|"
@@ -91,8 +94,6 @@ class Calls:
     # ── Código propio ─────────────────────────────────────────────────────────────────────────────────
 
     def invoke(self, func: Func, args: list[Value], kwargs: Kwargs, st: State) -> Value:
-        from .walker import MAX_DEPTH, TIRED, Frame
-
         dirt = first_dirt([*args, *kwargs.values()])
         nested = sum(f.func is not None and f.func.node is func.node for f in self.frames)
         if len(self.frames) > MAX_DEPTH or nested > (0 if self.steps > 4 * TIRED else 2):

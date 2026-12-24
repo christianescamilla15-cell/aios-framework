@@ -16,12 +16,10 @@ from typing import Any, Optional
 from . import library as lib
 from .calls import Calls
 from .expressions import Expressions
-from .values import (NOTHING, Bound, Class, DictCell, Dirt, Func, Hostile, Known, ListCell, Module, ObjCell, OutOfSteps, Ref,
-                     State, Stop, Unknown, Value, dirt_of, first_dirt, hashable, join, join_states, known)
+from .values import (NOTHING, Bound, Class, DictCell, Dirt, Frame, Func, Hostile, Known, ListCell, Module, ObjCell,
+                     OutOfSteps, Ref, State, Stop, Unknown, Value, dirt_of, first_dirt, hashable, join, join_states, known)
 
 MAX_STEPS = 30_000                              # más que esto y el recorrido se declara sin terminar
-TIRED = 1_500                                   # a partir de aquí ya no se entra otra vez a una función inerte
-MAX_DEPTH = 12
 MAX_UNROLL = 48                                 # vueltas que se dan una por una; las demás se resumen en una
 MAX_TEXT_UNROLL = 300                           # al recorrer letra por letra lo que llegó de fuera
 LOOP_STEPS = 1_500                              # pasos después de los cuales un ciclo se resume, si no lee nada de fuera
@@ -36,15 +34,6 @@ class Hit:
     line: int
     text: str
     dirt: Optional[Dirt]
-
-
-@dataclass
-class Frame:
-    func: Optional[Func]
-    module: Module
-    returns: list[tuple[Value, State, int]] = field(default_factory=list)
-    yields: list[Value] = field(default_factory=list)
-    raised: bool = False
 
 
 @dataclass

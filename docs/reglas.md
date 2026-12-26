@@ -19,6 +19,7 @@ del CI; la cobertura sólo se reporta. Las reglas de organización usan los dato
 | S9 | Una supresión con ruta desde la raíz aplica a un escaneo de subdirectorio, sin falsos cruces | `tests/test_suppressions.py::test_paths_match_helper_scope_reduced` · `tests/test_suppressions.py::test_paths_match_helper_separator_aware` · `tests/test_suppressions.py::test_e2e_suppression_matches_with_scope_reduced_finding` |
 | S10 | El gate y `aios iterate` respetan las mismas supresiones | `tests/test_suppressions.py::test_security_gate_respects_suppressions` · `tests/test_iterative_scanner_suppressions.py` |
 | S11 | Los literales prohibidos se cuentan pero nunca se devuelven por MCP | `tests/test_mcp_server.py::test_forbidden_literals_suggest_does_not_leak` |
+| S12 | El informe señala una clave escrita en el código sin repetirla | `tests/test_flow.py::test_the_report_does_not_repeat_the_key` |
 
 ## El motor de Python
 

@@ -95,6 +95,9 @@ RULES: dict[str, Rule] = {
     "CREDENTIAL-PLAINTEXT-FILE-WRITE-PY": Rule(
         "A secret is saved to a file without encryption",
         "Keep it in a secrets manager or in the system keyring"),
+    "SESSION-KEY-IN-CODE-PY": Rule(
+        "The key that signs the sessions is written in the code: whoever reads it can get in as any user",
+        'Read it from the environment, os.environ["SECRET_KEY"], and change it: the one in the code is no longer a secret'),
     "STATIC-AUTH-BYPASS-NONE": Rule(
         "When the credential is missing, the check says yes",
         "With no credential, the answer is no: return False"),

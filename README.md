@@ -54,7 +54,7 @@ Python 3.11 o superior. No ejecuta el programa que revisa ni manda tu código a 
 tú enciendas el clasificador con un modelo.
 
 ```bash
-pip install "git+https://github.com/christianescamilla15-cell/aios-framework.git@v5.0.0"
+pip install "git+https://github.com/christianescamilla15-cell/aios-framework.git@v5.1.0"
 
 dowser                       # esta carpeta
 dowser app.py                # un archivo

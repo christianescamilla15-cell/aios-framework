@@ -11,6 +11,7 @@ from dataclasses import replace
 
 import pytest
 
+from aios.core.security_gate import scan_directory
 from aios.flow import scan_folder, scan_text
 from aios.flow.attacks import ldap_shape
 from aios.flow.habits import KINDS, habits
@@ -272,6 +273,9 @@ BAD_AND_GOOD: dict[str, tuple[str, str]] = {
                               "def f(user, logger):\n    logger.info('in: %s', len(user.password))\n"),
     "CREDENTIAL-PLAINTEXT-FILE-WRITE-PY": ("def f(x):\n    open('passwords.txt', 'w').write(x)\n",
                                            "def f():\n    return open('passwords.txt').read()\n"),
+    "SESSION-KEY-IN-CODE-PY": ("from flask import Flask\napp = Flask(__name__)\napp.config['SECRET_KEY'] = 'shop-2019'\n",
+                               "import os\nfrom flask import Flask\napp = Flask(__name__)\n"
+                               "app.config['SECRET_KEY'] = os.environ['SECRET_KEY']\n"),
     "STATIC-AUTH-BYPASS-NONE": ("def is_admin(user):\n    if user is None:\n        return True\n    return user.admin\n",
                                 "def is_admin(user):\n    if user is None:\n        return False\n    return user.admin\n"),
     "AUTH-MISSING-FLASK-ROUTE": ("@app.post('/orders')\ndef orders():\n    return save()\n",
@@ -306,6 +310,28 @@ def test_a_habit_is_told_from_its_good_twin(rule):
     bad, good = BAD_AND_GOOD[rule]
     assert rule in habits_of(bad)
     assert rule not in habits_of(good)
+
+
+@pytest.mark.parametrize("line, found", [
+    ("app.secret_key = 'shop-2019'", True),
+    ("app.secret_key = b'shop-2019'", True),
+    ("app.config.update(TESTING=False, SECRET_KEY='shop-2019')", True),
+    ("app.config.from_mapping(SECRET_KEY='shop-2019')", True),
+    ("INSTALLED_APPS = []\nSECRET_KEY = 'django-insecure-abc'", True),
+    ("app.secret_key = secrets.token_bytes(32)", False),
+    ("app.secret_key = ''", False),
+    ("app.config['SECRET_KEY'] = read('SECRET_KEY')", False),
+    ("names['SECRET_KEY'] = 'the variable with the key'", False),
+    ("SECRET_KEY = 'SECRET_KEY'", False),                          # el nombre de la variable, en un archivo que no es de ajustes
+])
+def test_the_key_that_signs_the_sessions(line, found):
+    assert ("SESSION-KEY-IN-CODE-PY" in habits_of(line)) is found
+
+
+def test_the_report_does_not_repeat_the_key(tmp_path):
+    (tmp_path / "app.py").write_text("app.config['SECRET_KEY'] = 'it\\'s-2019'\napp.secret_key = \"shop-2019\"\n", encoding="utf-8")
+    found = [f for f in scan_directory(tmp_path) if f.rule_id == "SESSION-KEY-IN-CODE-PY"]
+    assert [f.snippet for f in found] == ["app.config['SECRET_KEY'] = '…'", 'app.secret_key = "…"']
 
 
 def test_a_comment_is_not_a_habit():

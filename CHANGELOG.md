@@ -2,6 +2,12 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/); versiones [SemVer](https://semver.org/lang/es/).
 
+## [5.1.0] · 2026-12-26
+
+### Agregado
+- **`SESSION-KEY-IN-CODE-PY`**: la clave que firma las sesiones de Flask o de Django, escrita en el código. Con ella
+  cualquiera se hace pasar por cualquier usuario sin saber su contraseña. El informe señala el renglón y tapa la clave.
+
 ## [5.0.0] · 2026-12-24 · Dowser prueba el ataque
 
 En Python ya no busca renglones que se parecen a una falla: sigue el dato que llega de fuera, le manda ataques por el camino

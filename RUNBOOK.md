@@ -27,7 +27,7 @@ code --install-extension aios-vscode-*.vsix
 ## Verificar una instalación
 
 ```bash
-herramientas/humo.sh "$(command -v aios)" 5.0.0
+herramientas/humo.sh "$(command -v aios)" 5.1.0
 ```
 
 Falla si la versión no coincide o si el paquete no encuentra sus datos (reglas YAML y plantillas).

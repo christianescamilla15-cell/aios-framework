@@ -29,6 +29,7 @@ KINDS: dict[str, tuple[str, str]] = {
     "INSECURE-BIND-PYTHON": ("MEDIUM", "CWE-284"),
     "SENSITIVE-DATA-LOG-PY": ("HIGH", "CWE-532"),
     "CREDENTIAL-PLAINTEXT-FILE-WRITE-PY": ("HIGH", "CWE-256"),
+    "SESSION-KEY-IN-CODE-PY": ("HIGH", "CWE-798"),
     "STATIC-AUTH-BYPASS-NONE": ("HIGH", "CWE-287"),
     "AUTH-MISSING-FLASK-ROUTE": ("MEDIUM", "CWE-306"),
     "VERBOSE-ERROR-TRACEBACK-PY": ("HIGH", "CWE-209"),
@@ -52,6 +53,7 @@ def habits(tree: ast.Module, file: str = "", guarded: bool = False) -> list[Habi
             found += _call(node, names)
         elif isinstance(node, ast.Assign):
             found += _debug_flag(node, names)
+            found += _session_key(node, names)
         elif isinstance(node, ast.ExceptHandler) and _swallows(node):
             found.append(Habit("BARE-EXCEPT-HANDLER-PY", node.lineno))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -109,6 +111,8 @@ def _call(call: ast.Call, names: dict[str, str]) -> Iterator[Habit]:
     name = _dotted(call.func, names)
     owner, _, last = name.rpartition(".")
     given = {k.arg for k in call.keywords}
+    if last in ("update", "from_mapping") and owner.rpartition(".")[2] == "config" and _written(_keyword(call, "SECRET_KEY")):
+        yield Habit("SESSION-KEY-IN-CODE-PY", call.lineno)
     if "timeout" not in given and None not in given:              # None es **opciones: ahí puede venir el límite
         if _NETWORK.fullmatch(name):
             yield Habit("MISSING-TIMEOUT-REQUESTS-PY", call.lineno)
@@ -206,6 +210,21 @@ def _debug_flag(node: ast.Assign, names: dict[str, str]) -> Iterator[Habit]:
                 yield Habit("DEBUG-CODE-FLASK-ACTIVE", node.lineno)
 
 
+def _written(node: Optional[ast.AST]) -> bool:
+    """Un texto fijo y con algo adentro."""
+    return isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)) and bool(node.value)
+
+
+def _session_key(node: ast.Assign, names: dict[str, str]) -> Iterator[Habit]:
+    """`app.secret_key = "…"` y `app.config["SECRET_KEY"] = "…"`: con ella se firman las sesiones."""
+    for target in node.targets:
+        named = isinstance(target, ast.Attribute) and target.attr == "secret_key"
+        if isinstance(target, ast.Subscript) and _is(target.slice, "SECRET_KEY"):
+            named = _dotted(target.value, names).rpartition(".")[2] == "config"
+        if named and _written(node.value):
+            yield Habit("SESSION-KEY-IN-CODE-PY", node.lineno)
+
+
 def _settings(tree: ast.Module, file: str) -> Iterator[Habit]:
     """Los ajustes de Django escritos fijos. Dentro de un `if` no cuentan: ahí alguien ya decidió cuándo."""
     fixed: dict[str, ast.expr] = {}
@@ -217,6 +236,8 @@ def _settings(tree: ast.Module, file: str) -> Iterator[Habit]:
     django = "settings" in file.lower() or bool(fixed.keys() & {"INSTALLED_APPS", "MIDDLEWARE", "ROOT_URLCONF", "ALLOWED_HOSTS"})
     if django and _is(fixed.get("DEBUG"), True):
         yield Habit("DEBUG-CODE-DJANGO-SETTING", fixed["DEBUG"].lineno)
+    if django and _written(fixed.get("SECRET_KEY")):
+        yield Habit("SESSION-KEY-IN-CODE-PY", fixed["SECRET_KEY"].lineno)
     hosts = fixed.get("ALLOWED_HOSTS")
     if isinstance(hosts, (ast.List, ast.Tuple)) and any(_is(host, "*") for host in hosts.elts):
         yield Habit("INSECURE-BIND-DJANGO-WILDCARD-HOST", hosts.lineno)

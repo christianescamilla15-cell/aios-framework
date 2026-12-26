@@ -7,4 +7,4 @@ from importlib.metadata import PackageNotFoundError, version
 try:
     __version__ = version("aios-kiro")
 except PackageNotFoundError:
-    __version__ = "5.0.0"  # se está usando la carpeta sin instalarla
+    __version__ = "5.1.0"  # se está usando la carpeta sin instalarla

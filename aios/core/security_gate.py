@@ -2434,6 +2434,13 @@ def _findings_by_shape(content: str, rel: str, config: dict, proven: Optional[fr
                 yield Finding("CWE-798", "CRITICAL", f"FORBIDDEN-LITERAL-{literal[:20]}", rel, line, literal)
 
 
+def _covered(line: str) -> str:
+    """El renglón sin el secreto: el informe se manda por correo y se pega en tickets."""
+    # Una comilla que no cierra también se tapa: así todo texto coincide y el tiempo crece igual que el renglón.
+    literal = r"""(["'])((?:\\.|(?!\1)[^\\])*)(?:\1|\\?$)"""
+    return re.sub(literal, lambda m: m[0] if m[2] in ("", "SECRET_KEY") else f"{m[1]}…{m[1]}", line)
+
+
 def _findings_by_habit(texts: dict[str, str]) -> Iterator[Finding]:
     """Lo que se ve en cada programa de Python sin seguir ningún dato."""
     trees = {rel: parse(text) for rel, text in texts.items()}
@@ -2442,7 +2449,8 @@ def _findings_by_habit(texts: dict[str, str]) -> Iterator[Finding]:
         lines = texts[rel].splitlines()
         for rule_id, line in habits(tree, rel, guarded):
             severity, cwe = _HABITS[rule_id]
-            yield Finding(cwe, severity, rule_id, rel, line, lines[line - 1].strip()[:160] if line <= len(lines) else "")
+            text = lines[line - 1].strip() if line <= len(lines) else ""
+            yield Finding(cwe, severity, rule_id, rel, line, (_covered(text) if cwe == "CWE-798" else text)[:160])
 
 
 def _read(path: Path) -> Optional[str]:

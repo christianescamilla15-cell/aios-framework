@@ -54,7 +54,7 @@ Python 3.11 or newer. It never runs the program it reviews, and it sends your co
 on the classifier that asks a model.
 
 ```bash
-pip install "git+https://github.com/christianescamilla15-cell/aios-framework.git@v5.0.0"
+pip install "git+https://github.com/christianescamilla15-cell/aios-framework.git@v5.1.0"
 
 dowser --en                       # this folder (without --en it answers in Spanish)
 dowser --en app.py                # one file

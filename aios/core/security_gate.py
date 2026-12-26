@@ -2436,7 +2436,9 @@ def _findings_by_shape(content: str, rel: str, config: dict, proven: Optional[fr
 
 def _covered(line: str) -> str:
     """El renglón sin el secreto: el informe se manda por correo y se pega en tickets."""
-    return re.sub(r"""(["'])((?:\\.|(?!\1).)*)\1""", lambda m: m[0] if m[2] in ("", "SECRET_KEY") else f"{m[1]}…{m[1]}", line)
+    # Una comilla que no cierra también se tapa: así todo texto coincide y el tiempo crece igual que el renglón.
+    literal = r"""(["'])((?:\\.|(?!\1)[^\\])*)(?:\1|\\?$)"""
+    return re.sub(literal, lambda m: m[0] if m[2] in ("", "SECRET_KEY") else f"{m[1]}…{m[1]}", line)
 
 
 def _findings_by_habit(texts: dict[str, str]) -> Iterator[Finding]:

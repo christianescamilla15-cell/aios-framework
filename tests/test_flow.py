@@ -334,6 +334,12 @@ def test_the_report_does_not_repeat_the_key(tmp_path):
     assert [f.snippet for f in found] == ["app.config['SECRET_KEY'] = '…'", 'app.secret_key = "…"']
 
 
+def test_a_key_written_to_waste_time_is_covered_at_once(tmp_path):
+    """La clave sigue en el renglón de abajo; con la expresión anterior, tapar la primera parte no terminaba nunca."""
+    (tmp_path / "app.py").write_text('app.secret_key = "' + "\\a" * 60 + '\\\n2019"\n', encoding="utf-8")
+    assert [f.snippet for f in scan_directory(tmp_path)] == ['app.secret_key = "…"']
+
+
 def test_a_comment_is_not_a_habit():
     assert habits_of("# app.run(debug=True)\ntext = 'requests.get(url)'\n") == set()
 

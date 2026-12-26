@@ -7,7 +7,7 @@ name = "aios-kiro"
 version = "5.1.0"
 description = "Dowser: a security scanner that shows its work. It follows untrusted data through Python and hands you the input that breaks in."
 dependencies = [
-    "PyYAML>=6.0",
+    "PyYAML>=6.0.5",
     "Jinja2>=3.1",
     "defusedxml>=0.7.1",  # XML de terceros (cobertura, .config del repo escaneado)
 ]
